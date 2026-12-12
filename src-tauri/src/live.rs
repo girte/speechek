@@ -4680,7 +4680,9 @@ mod saved_audio_tests {
     /// 200 s and 400 s, the tail after them is still forwarded, and the
     /// complete finals from all three activities are joined into the result.
     /// The closing-activity pause lets the fake upstream answer each rotation
-    /// before the zero-paced stream reaches the next boundary.
+    /// before the zero-paced stream reaches the next boundary. Replaying 450 s
+    /// of PCM in an unoptimized test build takes over 40 s on slower machines,
+    /// so the hang guard allows 120 s.
     #[tokio::test]
     async fn a_long_saved_take_is_rotated_and_its_whole_tail_reaches_the_result() {
         let mut activity_ends = 0_u32;
@@ -4709,7 +4711,7 @@ mod saved_audio_tests {
         let pcm = loud_take(450);
 
         let text = tokio::time::timeout(
-            Duration::from_secs(30),
+            Duration::from_secs(120),
             replay_saved(
                 &provider,
                 key,
