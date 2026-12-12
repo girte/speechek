@@ -7,7 +7,7 @@
 //! copied only into the `Authorization` header and never appears in an error,
 //! a log line or a URL. URLs never appear in errors either (`without_url`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
@@ -41,6 +41,7 @@ pub const MAX_FRAGMENT_SECONDS: u32 = 600;
 const MAX_JSON_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MODEL_IDS: usize = 1000;
 const MAX_MODEL_ID_CHARS: usize = 200;
+const MAX_MODEL_METADATA_CHARS: usize = 64;
 
 /// A validated absolute endpoint URL (spec §3.3): `https`, or `http` only for
 /// `localhost`, `127.0.0.1`, `[::1]`; no userinfo, no fragment; query allowed.
@@ -589,32 +590,48 @@ fn string_field(value: Option<&mut Value>) -> Result<String, TransportError> {
     }
 }
 
-/// `GET models_url` with the key; returns the first 1000 sorted, distinct ids
-/// after discarding ids longer than 200 Unicode scalar values.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct ModelEntry {
+    pub id: String,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtype: Option<String>,
+}
+
+fn model_metadata(value: Option<&mut Value>) -> Option<String> {
+    string_field(value).ok().filter(|text| text.chars().nth(MAX_MODEL_METADATA_CHARS).is_none())
+}
+
+/// `GET models_url` with the key; returns up to 1000 models sorted by distinct
+/// id, with optional capability labels. Oversized labels are treated as absent.
 pub async fn list_models(
     client: &reqwest::Client,
     models_url: &Endpoint,
     key: &str,
-) -> Result<Vec<String>, TransportError> {
+) -> Result<Vec<ModelEntry>, TransportError> {
     let mut response = request_json(client.get(models_url.url.clone()), key, MODELS_TIMEOUT_SECS).await?;
     let data = response
         .get_mut("data")
         .and_then(Value::as_array_mut)
         .ok_or(TransportError::BadResponse)?;
-    let mut ids = BTreeSet::new();
+    let mut models = BTreeMap::new();
     for model in data {
         let id = string_field(model.get_mut("id"))?;
         if id.chars().nth(MAX_MODEL_ID_CHARS).is_some() {
             continue;
         }
-        if ids.len() == MAX_MODEL_IDS && ids.last().is_some_and(|last| &id >= last) {
+        if models.len() == MAX_MODEL_IDS && models.last_key_value().is_some_and(|(last, _)| &id >= last) {
             continue;
         }
-        if ids.insert(id) && ids.len() > MAX_MODEL_IDS {
-            ids.pop_last();
+        models.entry(id).or_insert_with(|| {
+            (model_metadata(model.get_mut("type")), model_metadata(model.get_mut("subtype")))
+        });
+        if models.len() > MAX_MODEL_IDS {
+            models.pop_last();
         }
     }
-    Ok(ids.into_iter().collect())
+    Ok(models.into_iter().map(|(id, (kind, subtype))| ModelEntry { id, kind, subtype }).collect())
 }
 
 async fn request_json(
@@ -1027,7 +1044,35 @@ mod tests {
         let expected = std::iter::once(longest_valid)
             .chain((0..MAX_MODEL_IDS - 1).map(|n| format!("id-{n:04}")))
             .collect::<Vec<_>>();
-        assert_eq!(result.unwrap(), expected);
+        assert_eq!(result.unwrap().into_iter().map(|model| model.id).collect::<Vec<_>>(), expected);
+    }
+
+    #[tokio::test]
+    async fn models_keep_optional_capability_labels_within_character_limit() {
+        let fixture = Fixture::bind().await;
+        let endpoint = fixture.endpoint(MODELS);
+        let client = client();
+        let longest_valid = "é".repeat(64);
+        let too_long = "é".repeat(65);
+        let payload = json!({"data": [
+            {"id": "untyped"},
+            {"id": "asr", "type": "audio", "subtype": "transcription"},
+            {"id": "asr", "type": "audio", "subtype": "speech"},
+            {"id": "bounded", "type": longest_valid, "subtype": too_long},
+            {"id": "invalid", "type": too_long, "subtype": 123}
+        ]}).to_string();
+        let server = async {
+            let request = fixture.next().await;
+            request.check("GET", MODELS);
+            request.respond(200, "", &payload).await;
+        };
+        let (result, ()) = tokio::join!(list_models(&client, &endpoint, KEY), server);
+        assert_eq!(result.unwrap(), [
+            ModelEntry { id: "asr".into(), kind: Some("audio".into()), subtype: Some("transcription".into()) },
+            ModelEntry { id: "bounded".into(), kind: Some(longest_valid), subtype: None },
+            ModelEntry { id: "invalid".into(), kind: None, subtype: None },
+            ModelEntry { id: "untyped".into(), kind: None, subtype: None },
+        ]);
     }
 
     #[tokio::test]
@@ -1106,8 +1151,8 @@ mod tests {
                 request.check("GET", MODELS);
                 request.respond(200, "", r#"{"data":[{"id":"z"},{"id":"a"},{"id":"z"}]}"#).await;
             };
-            let (ids, ()) = tokio::join!(list_models(&client, &models, KEY), models_server);
-            assert_eq!(ids.unwrap(), ["a", "z"]);
+            let (entries, ()) = tokio::join!(list_models(&client, &models, KEY), models_server);
+            assert_eq!(entries.unwrap().into_iter().map(|model| model.id).collect::<Vec<_>>(), ["a", "z"]);
             first.respond(200, "", r#"{"text":"first"}"#).await;
             let next_server = async {
                 let request = fixture.next().await;

@@ -2134,7 +2134,7 @@ impl ModelsRequest {
     async fn fetch(
         self,
         connections: &crate::backend::OpenAiRuntime,
-    ) -> Result<Result<Vec<String>, TransportError>, SettingsUiError> {
+    ) -> Result<Result<Vec<openai::ModelEntry>, TransportError>, SettingsUiError> {
         // Discovery shares admission with recognition but does not serialize
         // on the origin lock: it can run alongside transcription on this host.
         let _permit = connections.try_admit().map_err(|error| SettingsUiError::new(error.code, error.ui))?;
@@ -2144,9 +2144,20 @@ impl ModelsRequest {
             Err(error) => return Ok(Err(error)),
         };
         let stored_keys = crate::backend::snapshot_keys(&self.snapshot);
-        // A server can echo an Authorization value as an ID. Never offer
-        // that string in the renderer's free-input model combobox.
-        models.retain(|model| !model.contains(key) && !stored_keys.clone().any(|key| model.contains(key)));
+        let echoes_key = |text: &str| text.contains(key) || stored_keys.clone().any(|key| text.contains(key));
+        // A server can echo credentials in any field. Omit those IDs and
+        // strip those labels before the response reaches the renderer.
+        models.retain_mut(|model| {
+            if echoes_key(&model.id) {
+                return false;
+            }
+            for label in [&mut model.kind, &mut model.subtype] {
+                if label.as_deref().is_some_and(echoes_key) {
+                    *label = None;
+                }
+            }
+            true
+        });
         Ok(Ok(models))
     }
 }
@@ -2191,14 +2202,19 @@ pub async fn settings_check_connection(
     let key = key.map(Zeroizing::new);
     check_window(&window)?;
     let (card, models) = models_for_draft(&app, id, card, key, confirm).await?;
+    Ok(connection_check(card, models))
+}
+
+fn connection_check(card: ConnectionCard, models: Result<Vec<openai::ModelEntry>, TransportError>) -> ConnectionCheck {
     let mut missing = Vec::new();
     let mut category = None;
     let status = match models {
         Ok(models) => {
-            if !models.contains(&card.model) {
+            let contains_id = |id: &str| models.binary_search_by(|model| model.id.as_str().cmp(id)).is_ok();
+            if !contains_id(&card.model) {
                 missing.push(card.model);
             }
-            if card.cleanup.enabled && !models.contains(&card.cleanup.model) && !missing.contains(&card.cleanup.model) {
+            if card.cleanup.enabled && !contains_id(&card.cleanup.model) && !missing.contains(&card.cleanup.model) {
                 missing.push(card.cleanup.model);
             }
             if missing.is_empty() { "ok" } else { "model_missing" }
@@ -2210,12 +2226,12 @@ pub async fn settings_check_connection(
             "failed"
         }
     };
-    Ok(ConnectionCheck { status, missing, category })
+    ConnectionCheck { status, missing, category }
 }
 
 #[derive(Serialize)]
 pub struct ConnectionModels {
-    models: Vec<String>,
+    models: Vec<openai::ModelEntry>,
 }
 
 #[tauri::command]
@@ -2242,7 +2258,7 @@ async fn models_for_draft(
     card: ConnectionCard,
     key: Option<Zeroizing<String>>,
     confirm: bool,
-) -> Result<(ConnectionCard, Result<Vec<String>, TransportError>), SettingsUiError> {
+) -> Result<(ConnectionCard, Result<Vec<openai::ModelEntry>, TransportError>), SettingsUiError> {
     let handle = app.clone();
     let (card, request) = run_blocking(move || {
         let state = handle.state::<PreferencesState>();
@@ -3312,7 +3328,12 @@ mod tests {
             async move {
                 assert_eq!(headers["authorization"].to_str().unwrap(), format!("Bearer {}", "FAKE_SAVED_CONNECTION_KEY"));
                 hits.fetch_add(1, Ordering::SeqCst);
-                Json(serde_json::json!({"data":[{"id":"asr"}, {"id":"leaked-FAKE_SAVED_CONNECTION_KEY"}, {"id":"leaked-FAKE_KEY_ONE"}]}))
+                Json(serde_json::json!({"data": [
+                    {"id": "asr", "type": "audio", "subtype": "transcription"},
+                    {"id": "untyped", "type": "echo-FAKE_KEY_ONE", "subtype": "echo-FAKE_SAVED_CONNECTION_KEY"},
+                    {"id": "leaked-FAKE_SAVED_CONNECTION_KEY"},
+                    {"id": "leaked-FAKE_KEY_ONE"}
+                ]}))
             }
         }));
         let server = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
@@ -3351,13 +3372,29 @@ mod tests {
             let request = prepare_models(&state, Some(id), &draft_card, None, false).unwrap();
             let models = tokio::time::timeout(std::time::Duration::from_secs(2), request.fetch(&runtime))
                 .await.expect("discovery does not take the origin lock").unwrap().unwrap();
-            assert_eq!(models, ["asr"]);
+            assert_eq!(serde_json::to_value(ConnectionModels { models }).unwrap(), serde_json::json!({"models": [
+                {"id": "asr", "type": "audio", "subtype": "transcription"},
+                {"id": "untyped"}
+            ]}));
         }
         assert_eq!(requests.load(Ordering::SeqCst), 2);
         state.invalidate();
         *state.draft.lock() = Some(SettingsDraft::new(3));
         assert!(prepare_models(&state, Some(id), &draft_card, None, false).is_err());
         server.abort();
+    }
+
+    #[test]
+    fn connection_access_checks_ids_without_filtering_by_capability() {
+        let mut card = connection_card("http://localhost:7777");
+        card.model = "asr".into();
+        card.cleanup.enabled = true;
+        card.cleanup.model = "asr".into();
+        let models = vec![openai::ModelEntry {
+            id: "asr".into(), kind: Some("audio".into()), subtype: Some("transcription".into()),
+        }];
+        let report = connection_check(card, Ok(models));
+        assert_eq!(serde_json::to_value(report).unwrap(), serde_json::json!({"status": "ok", "missing": []}));
     }
 
     /// The key draft is a difference, not the presence of text. A list that was

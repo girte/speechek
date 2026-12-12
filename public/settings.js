@@ -2191,6 +2191,7 @@ const CONNECTION_FIELDS = Object.freeze([
 ]);
 /** The model fields that become comboboxes once the server listed its models. */
 const CONNECTION_COMBOS = Object.freeze(['model', 'cleanup.model']);
+const AUDIO_MODEL_SUBTYPES = new Set(['transcription', 'translation', 'speech', 'tts']);
 /** The addresses filled in from the transcription endpoint until edited. */
 const CONNECTION_SIBLINGS = Object.freeze({ models_url: '/models', 'cleanup.chat_url': '/chat/completions' });
 const TRANSCRIPTION_SUFFIX = /\/audio\/transcriptions$/i;
@@ -2621,7 +2622,15 @@ function renderConnection(card) {
     else field.setAttribute('aria-invalid', 'true');
   }
   renderCombos(card);
-  setText(card.parts.modelsState, card.models === null ? '' : msg('SettingsConnectionModelsReceived', { count: card.models.length }));
+  let modelsState = '';
+  if (card.models !== null) {
+    const count = card.models.count;
+    const recognition = card.models.model.length;
+    modelsState = card.parts.cleanup.hidden
+      ? msg('SettingsConnectionModelsReceived', { count, recognition })
+      : msg('SettingsConnectionModelsReceivedWithCleanup', { count, recognition, cleanup: card.models['cleanup.model'].length });
+  }
+  setText(card.parts.modelsState, modelsState);
   setText(card.parts.state, card.state);
   if (card.stateKind) card.parts.state.dataset.kind = card.stateKind;
   else delete card.parts.state.dataset.kind;
@@ -2646,7 +2655,8 @@ function renderCombos(card) {
     const wrap = input.closest('.combo-wrap');
     const list = wrap.querySelector('.combo-list');
     const toggle = wrap.querySelector('[data-combo-toggle]');
-    if (card.models === null) {
+    const options = card.models?.[name];
+    if (!options?.length) {
       if (openCombo?.input === input) closeCombo();
       for (const attribute of ['role', 'aria-autocomplete', 'aria-controls', 'aria-expanded', 'aria-activedescendant']) input.removeAttribute(attribute);
       toggle.hidden = true;
@@ -2659,14 +2669,14 @@ function renderCombos(card) {
     input.setAttribute('aria-controls', list.id);
     if (!input.hasAttribute('aria-expanded')) input.setAttribute('aria-expanded', 'false');
     toggle.hidden = false;
-    if (list.childElementCount !== card.models.length || card.models.some((model, index) => list.children[index].textContent !== model)) {
+    if (list.childElementCount !== options.length || options.some(({ id }, index) => list.children[index].textContent !== id)) {
       clearChildren(list);
-      card.models.forEach((model, index) => {
+      options.forEach(({ id }, index) => {
         const option = document.createElement('li');
         option.id = `${list.id}-${index}`;
         option.setAttribute('role', 'option');
         option.setAttribute('aria-selected', 'false');
-        option.textContent = model;
+        option.textContent = id;
         list.appendChild(option);
       });
     }
@@ -3136,8 +3146,13 @@ async function listConnectionModels(card) {
       else card.errors.model = messageOf(answer.error);
       return;
     }
-    const models = Array.isArray(answer.value?.models) ? answer.value.models.filter((model) => typeof model === 'string' && model !== '') : [];
-    card.models = Array.from(new Set(models)).sort((a, b) => a.localeCompare(b));
+    const models = answer.value.models.filter(({ id }) => id !== '').sort((a, b) => a.id.localeCompare(b.id));
+    const recognition = models.filter(({ subtype }) => subtype === 'transcription');
+    card.models = {
+      count: models.length,
+      model: recognition.length ? recognition : models,
+      'cleanup.model': models.filter(({ type, subtype }) => type !== 'audio' && !AUDIO_MODEL_SUBTYPES.has(subtype)),
+    };
   });
 }
 
