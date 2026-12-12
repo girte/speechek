@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title data-i18n="LabTitle">Speechek — Gemini Transcribe comparison</title>
+  <title data-i18n="LabTitle">Speechek — Transcription lab</title>
   <link rel="stylesheet" href="/styles.css">
   <script type="module" src="/app.js"></script>
 </head>
@@ -12,7 +12,7 @@
     <header class="masthead">
       <div class="brand"><span class="brand-mark" aria-hidden="true">◉</span> SPEECHEK <span class="edition" data-i18n="LabEdition">LAB</span></div>
       <h1><span data-i18n="LabHeadingFirst">Speak freely.</span><br><em data-i18n="LabHeadingSecond">Choose your result.</em></h1>
-      <p class="intro" data-i18n="LabIntro">Three Gemini Transcribe modes on one recording: fast Live Smart, processed Smart, and Verbatim. All three results appear side by side — choose the one that fits.</p>
+      <p class="intro" data-i18n="LabIntro">Compare all your applied providers on one recording. Results appear side by side, including text before and after cleanup where enabled.</p>
     </header>
 
     <section class="recorder" aria-labelledby="record-title">
@@ -22,7 +22,7 @@
         <span id="timer" class="timer" aria-label="Recording duration" data-i18n-aria-label="LabRecordingDuration">00:00</span>
         <span id="status" class="status" role="status" aria-live="polite"></span>
       </div>
-      <p class="hint" data-i18n="LabRecordingHint">The laboratory compares all three modes on one recording: three requests to Gemini. The mode for regular dictation is chosen in Speechek settings. Audio and keys are not saved through the browser. Maximum duration: 10 minutes. The microphone chosen in General settings applies to the next recording in the built-in laboratory.</p>
+      <p class="hint" data-i18n="LabRecordingHint">One recording uses requests from every provider shown. The lab does not change your dictation provider. Maximum duration: 10 minutes. In the app, the next take uses the microphone set in General.</p>
       <p id="browser-note" class="hint" data-i18n="LabBrowserNote" hidden>This page is open in a regular browser, not a Speechek window. Recording uses the microphone the browser asks you to allow; the device chosen in Speechek settings does not apply here.</p>
       <div id="warning" class="notice" role="status" hidden></div>
       <div id="error" class="error" role="alert" hidden></div>
@@ -30,15 +30,15 @@
 
     <section class="results" aria-labelledby="results-title">
       <div class="section-heading"><span class="section-index" data-i18n="LabResultSection">02 / RESULT</span><h2 id="results-title" data-i18n="LabTranscriptHeading">Transcription</h2></div>
-      <div class="result-grid">
-        <article class="result" id="live-card" aria-labelledby="live-title"><div class="result-head"><span class="result-tag" data-i18n="LabLiveTag">01 · LIVE</span><h3 id="live-title" data-i18n="ModeLiveLabel">Live Smart</h3><span class="model-name">gemini-transcribe-live-1</span></div><p id="live-text" class="transcript empty" aria-live="polite"></p><div id="live-meta" class="result-meta"></div></article>
-        <article class="result" id="smart-card" aria-labelledby="smart-title"><div class="result-head"><span class="result-tag" data-i18n="LabSmartTag">02 · AFTER RECORDING</span><h3 id="smart-title" data-i18n="ModeSmartLabel">Smart</h3><span class="model-name">gemini-transcribe-1</span></div><p id="smart-text" class="transcript empty"></p><div id="smart-meta" class="result-meta"></div></article>
-        <article class="result" id="verbatim-card" aria-labelledby="verbatim-title"><div class="result-head"><span class="result-tag" data-i18n="LabVerbatimTag">03 · AFTER RECORDING</span><h3 id="verbatim-title" data-i18n="ModeVerbatimLabel">Verbatim</h3><span class="model-name">gemini-transcribe-1</span></div><p id="verbatim-text" class="transcript empty"></p><div id="verbatim-meta" class="result-meta"></div></article>
+      <div class="result-grid" id="result-grid">
+        <article class="result" id="live-card" aria-labelledby="live-title" hidden><div class="result-head"><span class="result-tag" data-i18n="LabLiveTag">01 · LIVE</span><h3 id="live-title" data-i18n="ModeLiveLabel">Live Smart</h3><span class="model-name">gemini-transcribe-live-1</span></div><p id="live-text" class="transcript empty" aria-live="polite"></p><div id="live-meta" class="result-meta"></div></article>
+        <article class="result" id="smart-card" aria-labelledby="smart-title" hidden><div class="result-head"><span class="result-tag" data-i18n="LabSmartTag">02 · AFTER RECORDING</span><h3 id="smart-title" data-i18n="ModeSmartLabel">Smart</h3><span class="model-name">gemini-transcribe-1</span></div><p id="smart-text" class="transcript empty"></p><div id="smart-meta" class="result-meta"></div></article>
+        <article class="result" id="verbatim-card" aria-labelledby="verbatim-title" hidden><div class="result-head"><span class="result-tag" data-i18n="LabVerbatimTag">03 · AFTER RECORDING</span><h3 id="verbatim-title" data-i18n="ModeVerbatimLabel">Verbatim</h3><span class="model-name">gemini-transcribe-1</span></div><p id="verbatim-text" class="transcript empty"></p><div id="verbatim-meta" class="result-meta"></div></article>
       </div>
-      <p class="interpretation" data-i18n="LabInterpretation">Live Smart and batch Smart use different model variants and may format the same speech differently. Verbatim helps check words Smart may have changed. A connection error is not a recognition result.</p>
+      <p class="interpretation" data-i18n="LabInterpretation">Models may recognize and format the same speech differently. Compare the original with the cleaned text to see what the chat model changed. Errors are not recognition results.</p>
     </section>
 
-    <footer><p><strong data-i18n="LabPrivacyHeading">Privacy:</strong> <span data-i18n="LabPrivacyBody">Google's free tier may use submitted speech and responses to improve its services, including review by people. Do not dictate personal or confidential information. Your Gemini key is stored in Windows protected storage (the current user's DPAPI) beside %APPDATA%/Speechek/settings.json. View or change it in Settings — right-click the Speechek notification-area icon. The application reads the key locally and never passes it to the browser. Part of the insertion code is based on a third-party project —</span> <a href="/licenses/Handy.LICENSE" data-i18n="LabMitLicense">MIT license notice</a><span data-i18n="LabLicenseSeparator">; full list —</span> <a href="/licenses/THIRD-PARTY-NOTICES.txt" data-i18n="LabComponentLicenses">component licenses</a>.</p></footer>
+    <footer><p><strong data-i18n="LabPrivacyHeading">Privacy:</strong> <span data-i18n="LabPrivacyBody">Your recording is sent to every provider shown. Google's free tier may use submitted speech and responses to improve its services, including human review. Connections use the servers you specified. Do not dictate private or confidential information. Keys stay in protected Windows storage and are not passed to this page. Part of the insertion code is based on a third-party project —</span> <a href="/licenses/Handy.LICENSE" data-i18n="LabMitLicense">MIT license notice</a><span data-i18n="LabLicenseSeparator">; full list —</span> <a href="/licenses/THIRD-PARTY-NOTICES.txt" data-i18n="LabComponentLicenses">component licenses</a>.</p></footer>
   </main>
 </body>
 </html>

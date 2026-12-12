@@ -63,6 +63,9 @@ const BODY_LIMIT = 4096;
 const CONTENT_BODY_LIMIT = 1048576;
 /** The modes a result or an error report may name; '' is a session error. */
 const MODES = new Set(['', 'live', 'smart', 'verbatim']);
+const CONNECTION_ID = /^conn:[0-9a-f]{12}$/;
+const RAW_CONNECTION_ID = /^conn:[0-9a-f]{12}:raw$/;
+const isTarget = (name) => MODES.has(name) || CONNECTION_ID.test(name);
 /** One report carries at most this many boundary events. */
 const EVENTS_LIMIT = 16;
 /** Counters are coalesced into a report at most once per second. */
@@ -291,7 +294,7 @@ function errorEntry(mode, message, ui, diagnostic) {
   }
   if (text === '' && descriptor === null) return null;
   const entry = {
-    mode: typeof mode === 'string' && MODES.has(mode) ? mode : '',
+    mode: typeof mode === 'string' && isTarget(mode) ? mode : '',
     message: text,
   };
   if (descriptor !== null) entry.ui = descriptor;
@@ -302,8 +305,8 @@ function errorEntry(mode, message, ui, diagnostic) {
 /**
  * The object `stop()` resolved with, copied whole while the core still holds
  * it, so the terminal report and the caller see the same values and no later
- * mutation of either can reach a report that was already built. The three maps
- * are the whole resolution: a shape the core does not promise is answered with
+ * mutation of either can reach a report that was already built. A shape the
+ * core does not promise is answered with
  * null, and the caller accounts for that content as lost rather than sending a
  * repaired or partial resolution.
  */
@@ -318,7 +321,8 @@ function copyResult(result) {
     const map = result[name];
     if (!map || typeof map !== 'object' || Array.isArray(map)) return null;
     for (const [mode, text] of Object.entries(map)) {
-      if (!MODES.has(mode) || (!session && mode === '')) return null;
+      if (!isTarget(mode) && (session || !RAW_CONNECTION_ID.test(mode))) return null;
+      if (!session && mode === '') return null;
       if (typeof text !== 'string') return null;
       target[mode] = text;
     }
@@ -326,15 +330,24 @@ function copyResult(result) {
   const details = result.errorDetails;
   if (!details || typeof details !== 'object' || Array.isArray(details)) return null;
   for (const [mode, ui] of Object.entries(details)) {
-    if (!MODES.has(mode)) return null;
+    if (!isTarget(mode)) return null;
     const descriptor = copyDescriptor(ui);
     if (descriptor === null) return null;
     errorDetails[mode] = descriptor;
   }
+  const warnings = result.warnings;
+  if (!warnings || typeof warnings !== 'object' || Array.isArray(warnings)) return null;
+  for (const [id, warning] of Object.entries(warnings)) {
+    if (!CONNECTION_ID.test(id) || typeof warning?.code !== 'string'
+        || typeof warning.message !== 'string' || typeof warning.ui?.key !== 'string') return null;
+  }
+  const warningSnapshot = snapshot(warnings);
+  if (warningSnapshot === null) return null;
   return Object.freeze({
     results: Object.freeze(results),
     errors: Object.freeze(errors),
     errorDetails: Object.freeze(errorDetails),
+    warnings: warningSnapshot,
   });
 }
 

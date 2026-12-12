@@ -259,6 +259,14 @@ p { margin: 0; }
 
 .overlay[data-state="error"] .status { color: var(--error); }
 
+/* A cleanup warning is a complete post-insertion message with no second line.
+   Give it the reclaimed space when a long connection name wraps. */
+.overlay[data-state="warning"] .mode:empty { display: none; }
+.overlay[data-state="warning"] .readout:has(.mode:empty) .status {
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+}
+
 /* The clipboard fallback and a warning the user still has to act on — the take
    it belongs to is already gone — are accents, not failures. */
 .overlay[data-state="copied"] .status,

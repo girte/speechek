@@ -111,15 +111,26 @@ pub(super) fn value_bytes(value: &Value) -> u64 {
     }
 }
 
+fn connection_key(key: &str, allow_raw: bool) -> bool {
+    key.strip_prefix("conn:").is_some_and(|id| {
+        let id = if allow_raw { id.strip_suffix(":raw").unwrap_or(id) } else { id };
+        crate::secrets::valid_connection_id(id)
+    })
+}
+
+fn result_key(key: &str) -> bool {
+    matches!(key, "live" | "smart" | "verbatim" | "") || connection_key(key, true)
+}
+
 pub(super) fn valid_result(result: &Value) -> bool {
     let Some(object) = result.as_object() else { return false; };
-    if object.keys().any(|key| !matches!(key.as_str(), "results" | "errors" | "errorDetails")) {
+    if object.keys().any(|key| !matches!(key.as_str(), "results" | "errors" | "errorDetails" | "warnings")) {
         return false;
     }
     for name in ["results", "errors", "errorDetails"] {
         let Some(map) = object.get(name).and_then(Value::as_object) else { return false; };
         for (mode, value) in map {
-            if !matches!(mode.as_str(), "live" | "smart" | "verbatim" | "") {
+            if !result_key(mode) {
                 return false;
             }
             if name != "errorDetails" && !value.is_string() {
@@ -130,7 +141,9 @@ pub(super) fn valid_result(result: &Value) -> bool {
             }
         }
     }
-    true
+    object.get("warnings").is_none_or(|warnings| warnings.as_object().is_some_and(|map| {
+        map.iter().all(|(key, value)| connection_key(key, false) && value.is_object())
+    }))
 }
 
 pub(super) fn valid_error(error: &Value) -> bool {
@@ -139,7 +152,7 @@ pub(super) fn valid_error(error: &Value) -> bool {
         return false;
     }
     object.get("mode").and_then(Value::as_str)
-        .is_some_and(|mode| matches!(mode, "live" | "smart" | "verbatim" | ""))
+        .is_some_and(result_key)
         && object.get("message").is_some_and(Value::is_string)
         && object.get("ui").is_none_or(|ui| ui.is_null() || ui.is_object())
         && object.get("diagnostic").is_none_or(|value| value.is_null() || value.is_string())

@@ -1,9 +1,8 @@
 import { createRecorder } from './recorder.js';
-import { t, formatError, initI18n, onLanguageChange, applyTranslations, refreshLanguageSnapshot } from './i18n.js';
+import { t, formatError, initI18n, onLanguageChange, applyTranslations, acceptLanguageSnapshot, refreshLanguageSnapshot } from './i18n.js';
 
-/** The laboratory always runs all three modes on one take; nothing selects a subset. */
-const MODES = ['live', 'smart', 'verbatim'];
-const BATCH_MODES = ['smart', 'verbatim'];
+const GEMINI_MODES = ['live', 'smart', 'verbatim'];
+const GEMINI_EMPTY = { live: 'LabLiveEmpty', smart: 'LabSmartEmpty', verbatim: 'LabVerbatimEmpty' };
 
 /** The Tauri global the shell injects; absent when the page runs in a browser. */
 const tauri = globalThis.__TAURI__;
@@ -35,11 +34,15 @@ const error = $('error');
 const warning = $('warning');
 const browserNote = $('browser-note');
 const timer = $('timer');
-const panels = {
-  live: [$('live-text'), $('live-meta')],
-  smart: [$('smart-text'), $('smart-meta')],
-  verbatim: [$('verbatim-text'), $('verbatim-meta')],
-};
+const resultGrid = $('result-grid');
+const panels = new Map(GEMINI_MODES.map((mode) => [mode, [$(`${mode}-text`), $(`${mode}-meta`)]]));
+const connectionCards = new Map();
+let modes = [];
+let providerIds = [];
+let providerSignature = null;
+let providerLoad = 0;
+let labEpoch = 0;
+let starting = false;
 
 let sessionStarted = false;
 let recording = false;
@@ -82,10 +85,7 @@ function subscribeCaptureEvents() {
 if (browserNote && !embedded) browserNote.hidden = false;
 
 /** Presentation state is separate from capture state and user transcript text. */
-const resultDisplay = new Map(MODES.map((name) => [name, {
-  body: ui({ live: 'LabLiveEmpty', smart: 'LabSmartEmpty', verbatim: 'LabVerbatimEmpty' }[name]),
-  meta: ui('LabWaitingRecording'),
-}]));
+const resultDisplay = new Map();
 let labelDisplay = ui('LabStartRecording');
 let statusDisplay = ui('LabReadyToRecord');
 let errorDisplay = null;
@@ -95,7 +95,7 @@ document.querySelector('title')?.removeAttribute('data-i18n');
 
 function displayText(value) { return typeof value === 'string' ? value : formatError(value); }
 function setResult(name, text, meta, empty = false) {
-  const [body, footer] = panels[name];
+  const [body, footer] = panels.get(name);
   // Strings here are dictated text; only descriptors are rewritten on translation.
   resultDisplay.set(name, { body: typeof text === 'string' ? null : text, meta });
   body.textContent = displayText(text);
@@ -131,12 +131,103 @@ function renderLanguage() {
   status.textContent = displayText(statusDisplay);
   if (errorDisplay !== null) error.textContent = displayText(errorDisplay);
   if (warning && warningDisplay !== null) warning.textContent = displayText(warningDisplay);
+  for (const [key, card] of connectionCards) {
+    if (key.endsWith(':clean')) card.querySelector('h3').textContent = t('LabConnectionCleaned', { name: card.dataset.providerName });
+  }
   for (const [name, display] of resultDisplay) {
-    const [body, footer] = panels[name];
+    const [body, footer] = panels.get(name);
     if (display.body !== null) body.textContent = displayText(display.body);
     footer.textContent = displayText(display.meta);
   }
 }
+function connectionCard(key, name, model, cleanup) {
+  const card = document.createElement('article');
+  card.className = 'result';
+  card.setAttribute('aria-labelledby', `${key}-title`);
+  const head = document.createElement('div');
+  head.className = 'result-head';
+  const tag = document.createElement('span');
+  tag.className = 'result-tag';
+  tag.dataset.i18n = 'LabConnectionKind';
+  const title = document.createElement('h3');
+  title.id = `${key}-title`;
+  if (cleanup) card.dataset.providerName = name;
+  title.textContent = cleanup ? t('LabConnectionCleaned', { name }) : name;
+  const modelName = document.createElement('span');
+  modelName.className = 'model-name';
+  modelName.textContent = model;
+  head.append(tag, title, modelName);
+  const body = document.createElement('p');
+  body.className = 'transcript empty';
+  const meta = document.createElement('div');
+  meta.className = 'result-meta';
+  card.append(head, body, meta);
+  panels.set(key, [body, meta]);
+  connectionCards.set(key, card);
+  resultGrid.append(card);
+  setResult(key, ui('LabConnectionEmpty'), ui('LabWaitingRecording'), true);
+}
+
+function paintProviders(providers) {
+  modes = providers.some(({ id, available }) => id === 'gemini' && available) ? GEMINI_MODES : [];
+  const connections = providers.filter(({ id, kind, available }) => kind === 'openai' && available && /^conn:[0-9a-f]{12}$/.test(id));
+  providerIds = connections.map(({ id }) => id);
+  for (const mode of GEMINI_MODES) {
+    $(`${mode}-card`).hidden = modes.length === 0;
+    if (modes.length) setResult(mode, ui(GEMINI_EMPTY[mode]), ui('LabWaitingRecording'), true);
+  }
+  for (const [id, card] of connectionCards) {
+    card.remove();
+    panels.delete(id);
+    resultDisplay.delete(id);
+  }
+  connectionCards.clear();
+  for (const { id, name, cleanup, model, cleanupModel } of connections) {
+    connectionCard(id, name, model, false);
+    if (cleanup) connectionCard(`${id}:clean`, name, [model, cleanupModel].filter(Boolean).join(' · '), true);
+  }
+  applyTranslations(resultGrid);
+}
+
+async function loadProviders({ forTake = false } = {}) {
+  const epoch = labEpoch;
+  const request = ++providerLoad;
+  let canRecord = true; // An inventory read failure is retryable.
+  button.disabled = true;
+  try {
+    const response = await fetch('/api/settings', { cache: 'no-store', signal: AbortSignal.timeout(2000) });
+    if (!response.ok) throw new Error();
+    const settings = await response.json();
+    if (epoch !== labEpoch || request !== providerLoad) return false;
+    acceptLanguageSnapshot(settings);
+    canRecord = showProviderInventory(settings.providers, forTake);
+    return canRecord;
+  } catch {
+    if (epoch === labEpoch && request === providerLoad) setStatus(ui('LabConnectionLoadFailed'));
+    return false;
+  } finally {
+    if (epoch === labEpoch && request === providerLoad) button.disabled = !canRecord;
+  }
+}
+
+function showProviderInventory(providers, forTake = false) {
+  const signature = JSON.stringify(providers);
+  const changed = signature !== providerSignature;
+  if (changed || forTake) {
+    paintProviders(providers);
+    providerSignature = signature;
+    clearError();
+    clearWarning();
+  }
+  const available = modes.length + providerIds.length > 0;
+  if (changed || forTake || !sessionStarted || statusDisplay.key === 'LabConnectionLoadFailed') {
+    setStatus(ui(available ? 'LabReadyToRecord' : 'LabConnectionNoProviders'));
+  }
+  return available;
+}
+
+const targets = () => [...modes, ...providerIds];
+
 function timeText(seconds) {
   return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
 }
@@ -149,8 +240,9 @@ function summarize(report) {
   const failure = (name) => (report ? report.errors[name] : failures.get(name));
   const live = text('live');
   if (live) setResult('live', live, ui('LabDone'));
-  const succeeded = MODES.filter((name) => text(name));
-  if (succeeded.length === MODES.length) { setStatus(ui('LabTranscriptionReady')); return; }
+  const wanted = targets();
+  const succeeded = wanted.filter((name) => text(name));
+  if (succeeded.length === wanted.length && succeeded.length) { setStatus(ui('LabTranscriptionReady')); return; }
   if (failure('')) { setStatus(ui('LabTranscriptionFailed')); return; }
   if (succeeded.length) { setStatus(ui('LabPartialResults')); return; }
   setStatus(ui('LabTranscriptionFailed'));
@@ -179,7 +271,7 @@ function ensureRecorder() {
           clearError();
           timer.textContent = '00:00';
           setStatus(ui(shell ? 'LabOpeningMicrophone' : 'LabRequestingMicrophone'));
-          for (const name of MODES) setResult(name, ui('LabWaitingRecordingEllipsis'), ui('LabWaiting'), true);
+          for (const name of [...modes, ...connectionCards.keys()]) setResult(name, ui('LabWaitingRecordingEllipsis'), ui('LabWaiting'), true);
           return;
         }
         if (next === 'recording') {
@@ -191,7 +283,7 @@ function ensureRecorder() {
           tickFrom = Date.now();
           stopTick();
           tick = setInterval(() => { timer.textContent = timeText(Math.floor((Date.now() - tickFrom) / 1000)); }, 250);
-          setStatus(ui('LabRecordingAndTranscribing'));
+          setStatus(ui(modes.includes('live') ? 'LabRecordingAndTranscribing' : 'LabConnectionRecording'));
           return;
         }
         if (next === 'stopping') {
@@ -199,10 +291,11 @@ function ensureRecorder() {
           stopTick();
           button.disabled = true;
           setLabel(ui('LabProcessing'));
-          setStatus(ui('LabFinishingLive'));
-          for (const name of BATCH_MODES) {
+          setStatus(ui(modes.includes('live') ? 'LabFinishingLive' : 'LabProcessingRecording'));
+          for (const name of [...modes.filter((mode) => mode !== 'live'), ...connectionCards.keys()]) {
             batchBegan.set(name, performance.now());
-            setResult(name, ui('LabProcessingRecording'), ui('LabBatchRequest'), true);
+            const request = connectionCards.has(name) ? 'LabConnectionRequest' : 'LabBatchRequest';
+            setResult(name, ui('LabProcessingRecording'), ui(request), true);
           }
           return;
         }
@@ -220,18 +313,34 @@ function ensureRecorder() {
       onInterim(name, text) {
         setResult(name, text, ui('LabInterimText'));
       },
-      onFinal(name, text) {
+      onFinal(name, text, raw, warning) {
         confirmed.set(name, text);
         failures.delete(name);
         const began = batchBegan.get(name);
         const meta = name === 'live' ? ui('LabConfirmedText') : began === undefined ? ui('LabDone')
           : ui('LabDoneDuration', { seconds: ((performance.now() - began) / 1000).toFixed(1) });
-        setResult(name, text, meta);
+        setResult(name, raw ?? text, warning ?? meta);
+        const cleaned = `${name}:clean`;
+        if (connectionCards.has(cleaned)) {
+          connectionCards.get(cleaned).hidden = raw === undefined;
+          if (raw !== undefined) setResult(cleaned, text, meta);
+        }
       },
       onError(name, message, descriptor) {
-        if (!confirmed.has(name)) failures.set(name, message);
+        confirmed.delete(name);
+        failures.set(name, message);
         const detail = descriptor ?? message;
-        if (panels[name]) setResult(name, typeof detail === 'string' ? { message: detail } : detail, ui('LabErrorNotComparable'));
+        if (name === '') {
+          for (const target of targets()) {
+            if (!confirmed.has(target)) setResult(target, ui('LabTextNotTranscribed'), ui('LabErrorNotComparable'), true);
+            const cleaned = connectionCards.get(`${target}:clean`);
+            if (cleaned && !confirmed.has(target)) cleaned.hidden = true;
+          }
+        } else {
+          if (panels.has(name)) setResult(name, typeof detail === 'string' ? { message: detail } : detail, ui('LabErrorNotComparable'));
+          const cleaned = connectionCards.get(`${name}:clean`);
+          if (cleaned) cleaned.hidden = true;
+        }
         showError(detail);
       },
     });
@@ -335,9 +444,10 @@ function onMicError(event) {
  * window, so nothing is asked of it here and no part of the take is transcribed.
  */
 function onLabClosed() {
-  const take = native;
-  if (!take) return;
-  dropNativeTake(take, LAB_CLOSED);
+  labEpoch += 1;
+  starting = false;
+  if (native) dropNativeTake(native, LAB_CLOSED);
+  else dropRecorder();
 }
 
 /**
@@ -391,7 +501,7 @@ function dropNativeTake(take, message) {
   failures.clear();
   batchBegan.clear();
   clearWarning();
-  for (const name of MODES) setResult(name, ui('LabTextNotTranscribed'), ui('LabErrorNotComparable'), true);
+  for (const name of [...modes, ...connectionCards.keys()]) setResult(name, ui('LabTextNotTranscribed'), ui('LabErrorNotComparable'), true);
   showError(message);
   setStatus(ui('LabTranscriptionNotStarted'));
 }
@@ -433,7 +543,7 @@ async function beginNative() {
     globalThis.__speechekDevDiagnostics?.setContext?.('lab', take.generation);
     // External first, and awaited: a shell that opened a device before the
     // recorder accepted the frames of it would drop the beginning of the take.
-    await ensureRecorder().start({ modes: MODES, external: true });
+    await ensureRecorder().start({ modes, providers: providerIds, external: true });
     if (take.dropped || take.stopping || native !== take) return;
     setStatus(ui('LabOpeningDeviceMicrophone'));
     let answer;
@@ -449,7 +559,7 @@ async function beginNative() {
     }
     // The recorder announced the recording before the device was open; the take
     // is only really running once the shell answers.
-    setStatus(ui('LabRecordingAndTranscribing'));
+    setStatus(ui(modes.includes('live') ? 'LabRecordingAndTranscribing' : 'LabConnectionRecording'));
     // An external take has no recorder timer; the laboratory keeps its ten minutes.
     take.capTimer = setTimeout(() => { void haltNative(); }, LAB_CAP_MS);
   } catch (cause) {
@@ -528,16 +638,20 @@ function fallbackLine(device) {
 
 /** Opens the microphone the laboratory records with, from the shell or the browser. */
 async function begin() {
-  sessionStarted = false;
-  if (shell) {
-    await beginNative();
-    return;
-  }
+  if (starting) return;
+  starting = true;
+  const epoch = labEpoch;
   try {
-    await ensureRecorder().start({ modes: MODES });
+    if (!(await loadProviders({ forTake: true })) || epoch !== labEpoch) return;
+    sessionStarted = false;
+    if (shell) await beginNative();
+    else await ensureRecorder().start({ modes, providers: providerIds });
   } catch (cause) {
+    if (epoch !== labEpoch) return;
     showError(cause?.ui ? cause : messageOf(cause, MIC_FAILED));
     setStatus(MIC_FAILED);
+  } finally {
+    if (epoch === labEpoch) starting = false;
   }
 }
 
@@ -559,19 +673,29 @@ async function halt() {
 }
 
 /** Catalog failure must never arm either capture path or install its actions. */
-void initI18n().then((ready) => {
+let initialProviders;
+void initI18n({ onSettings(settings) {
+  if (providerSignature === null && Array.isArray(settings.providers)) initialProviders = settings.providers;
+} }).then((ready) => {
   if (!ready.catalogReady) return;
   renderLanguage();
   onLanguageChange(renderLanguage);
   listening = subscribeCaptureEvents();
-  button.disabled = false;
   button.addEventListener('click', () => { if (recording) void halt(); else void begin(); });
-  window.addEventListener('focus', () => { void refreshLanguageSnapshot(); });
+  window.addEventListener('focus', () => {
+    if (!native && !starting && !halting && !button.classList.contains('recording')) void loadProviders();
+    else void refreshLanguageSnapshot();
+  });
+  if (initialProviders !== undefined) {
+    button.disabled = !showProviderInventory(initialProviders);
+    initialProviders = undefined;
+  } else void loadProviders();
 });
 
 // Leaving the page takes the shell's capture with it, best effort: the frames of
 // the take have nowhere to go after this page does, so it is never transcribed.
 window.addEventListener('pagehide', () => {
+  labEpoch += 1;
   const take = native;
   if (take) {
     take.dropped = true;

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-settings-set-connections-dirty"
+description = "Enables the settings_set_connections_dirty command without any pre-configured scope."
+commands.allow = ["settings_set_connections_dirty"]
+
+[[permission]]
+identifier = "deny-settings-set-connections-dirty"
+description = "Denies the settings_set_connections_dirty command without any pre-configured scope."
+commands.deny = ["settings_set_connections_dirty"]

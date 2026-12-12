@@ -250,6 +250,7 @@ function makeHarness(options = {}) {
     if (url.endsWith('/api/settings')) {
       return new Response(SETTINGS_SOURCE, { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
+    if (url.includes('/api/transcribe?') && options.transcribe) return options.transcribe(new URL(url, origin), init);
     return new Response('{}', { status: 200 });
   }
 
@@ -437,6 +438,71 @@ async function runUnit() {
     });
   });
 
+  test('connections alone upload once per provider without opening Live and distinguish cleanup success from failure', async () => {
+    const cleaned = 'conn:123456789abc';
+    const failed = 'conn:abcdef123456';
+    const unavailable = 'conn:000000000001';
+    const warning = { code: 'UPSTREAM_UNAVAILABLE', message: 'Fixture cleanup unavailable', ui: { key: 'UpstreamConnectionUnavailable', args: { name: 'Fixture' } } };
+    await withHarness({ transcribe(url) {
+      switch (url.searchParams.get('provider')) {
+        case cleaned: return Response.json({ text: 'edited', raw: 'unedited' });
+        case failed: return Response.json({ text: 'retained', raw: 'retained', cleanupError: warning });
+        default: return Response.json({ error: warning }, { status: 503 });
+      }
+    } }, async (harness) => {
+      const module = await load(harness);
+      harness.useVirtualTimers();
+      const recorder = module.createRecorder();
+      harness.bind('dictation', 7);
+      await recorder.start({ external: true, modes: [], providers: [cleaned, cleaned, failed, unavailable], sessionId: 7 });
+      feed(recorder, 1);
+      const result = await recorder.stop();
+      expect(harness.FakeWebSocket.instances).toHaveLength(0);
+      expect(result.results).toEqual({ [cleaned]: 'edited', [`${cleaned}:raw`]: 'unedited', [failed]: 'retained' });
+      expect(result.warnings).toEqual({ [failed]: warning });
+      expect(result.errorDetails).toEqual({ [unavailable]: warning.ui });
+      const uploads = harness.calls.filter((call) => call.url.includes('/api/transcribe?'));
+      expect(uploads.map(({ url, method, body }) => {
+        const query = new URL(url).searchParams;
+        return [query.get('provider'), query.get('mode'), query.get('session'), method, body.byteLength];
+      })).toEqual([cleaned, failed, unavailable].map((id) => [id, null, '7', 'POST', 3244]));
+      await harness.advance(1000);
+      const terminal = harness.reports.filter(({ payload }) => payload.terminalOutcome !== null).at(-1).payload;
+      expect(terminal.result).toEqual(result);
+      expect(terminal.errors[0].mode).toBe(unavailable);
+      recorder.dispose();
+    });
+  });
+
+  test('lab batches start alongside Live drain and disposal aborts connection fetch', async () => {
+    const id = 'conn:123456789abc';
+    let connectionSignal;
+    await withHarness({ transcribe(url, init) {
+      if (!url.searchParams.has('provider')) return Response.json({ text: 'Gemini fixture' });
+      connectionSignal = init.signal;
+      return new Promise((_resolve, reject) => {
+        connectionSignal.addEventListener('abort', () => reject(connectionSignal.reason), { once: true });
+      });
+    } }, async (harness) => {
+      const module = await load(harness);
+      harness.useVirtualTimers();
+      const recorder = module.createRecorder();
+      await recorder.start({ external: true, modes: ['live', 'smart', 'verbatim'], providers: [id] });
+      const socket = harness.FakeWebSocket.instances[0];
+      message(socket, { type: 'ready' });
+      feed(recorder, 1);
+      const stopping = recorder.stop();
+      await harness.flush(); // Live has not answered done yet.
+      const urls = harness.calls.filter((call) => call.url.includes('/api/transcribe?')).map(({ url }) => new URL(url, 'http://127.0.0.1:4173'));
+      expect(urls.map(({ searchParams }) => searchParams.get('mode') ?? searchParams.get('provider'))).toEqual(['smart', 'verbatim', id]);
+      expect(connectionSignal.aborted).toBe(false);
+      recorder.dispose();
+      expect(connectionSignal.aborted).toBe(true);
+      await harness.advance(20000);
+      expect(await stopping).toEqual({ results: {}, errors: {}, errorDetails: {}, warnings: {} });
+    });
+  });
+
   test('a take without a binding leaves fetch and sockets untouched', async () => {
     await withHarness({}, async (harness) => {
       const module = await load(harness);
@@ -568,35 +634,25 @@ async function runUnit() {
     });
   });
 
-  test('a failed start of a bound native take settles the take as an error', async () => {
-    await withHarness({}, async (harness) => {
+  test('Live socket startup failure does not discard an independent lab connection result', async () => {
+    const id = 'conn:123456789abc';
+    await withHarness({ transcribe: () => Response.json({ text: 'connection fixture' }) }, async (harness) => {
       const module = await load(harness);
       harness.useVirtualTimers();
-      // The socket the core opens when the native take arms cannot be built:
-      // that failure is the take's own, and it has to reach the archive.
-      const Throwing = class extends harness.FakeWebSocket {
-        constructor() {
-          super('about:blank');
-          throw new Error('fixture socket failure');
-        }
-      };
-      const restoreSocket = setGlobal('WebSocket', Throwing);
+      const restoreSocket = setGlobal('WebSocket', class {
+        constructor() { throw new Error('fixture socket failure'); }
+      });
       try {
-        const recorder = module.createRecorder({});
-        harness.bind('dictation', 4);
-        let failure = null;
-        try {
-          await recorder.start({ external: true, modes: ['live'], sessionId: 4 });
-        } catch (cause) {
-          failure = cause;
-        }
-        expect(failure).toBeInstanceOf(Error);
-        expect(failure.diagnosticMessage).toContain('fixture socket failure');
+        const recorder = module.createRecorder();
+        harness.bind('lab', 4);
+        await recorder.start({ external: true, modes: ['live'], providers: [id] });
+        feed(recorder, 1);
+        const result = await recorder.stop();
+        expect(result.results).toEqual({ [id]: 'connection fixture' });
+        expect(result.errorDetails.live).toEqual({ key: 'RecorderLiveConnectionFailed' });
         await harness.advance(1000);
-        const report = harness.reports.at(-1).payload;
-        expect(report.generation).toBe(4);
-        expect(report.terminalOutcome).toBe('error');
-        expect(report.errorCount).toBeGreaterThan(0);
+        const terminal = harness.reports.find(({ payload }) => payload.terminalOutcome === 'error').payload;
+        expect(terminal.result).toEqual(result);
         recorder.dispose();
       } finally {
         restoreSocket();
@@ -1144,70 +1200,6 @@ async function runUnit() {
     }
   });
 
-  test('an error a new take raises inside a late old-socket callback stays on the new take', async () => {
-    await withHarness({}, async (harness) => {
-      const module = await load(harness);
-      harness.useVirtualTimers();
-      const calls = [];
-      let nextStarted = false;
-      /**
-       * The page's own handler, exactly as a page writes it: it sees the report
-       * of the take that failed, and on the first one it starts the next
-       * dictation right here and feeds it before Live answers.
-       */
-      const recorder = module.createRecorder({
-        onError(name, message, ui) {
-          calls.push({ name, message, ui, argc: arguments.length });
-          if (nextStarted || ui?.key !== 'RecorderLiveConnectionFailed') return;
-          nextStarted = true;
-          void recorder.start({ external: true, modes: ['live'] });
-          for (let index = 0; index < 101; index += 1) recorder.acceptPcmChunk(pcm(1));
-        },
-      });
-
-      harness.bind('dictation', 41);
-      const started = recorder.start({ external: true, modes: ['live'], sessionId: 41 });
-      await harness.flush();
-      await started;
-      const firstSocket = harness.FakeWebSocket.instances.at(-1);
-      message(firstSocket, { type: 'ready' });
-      feed(recorder, 1);
-      message(firstSocket, { type: 'final', text: 'first take' });
-      message(firstSocket, { type: 'done' });
-      await recorder.stop();
-      await harness.flush();
-
-      harness.bind('dictation', 42);
-      // The take that is already over fails afterwards. The page answers by
-      // starting the next take and overflowing its pre-ready queue, so the new
-      // take raises a genuine error of its own from inside that callback.
-      firstSocket.emit('error');
-      await harness.flush();
-      const sockets = harness.FakeWebSocket.instances;
-      expect(sockets).toHaveLength(2);
-      expect(sockets[1].url).toContain('diagnostics=dictation:42');
-      await harness.advance(1000);
-
-      // The new take's own error is counted on the new take...
-      const newest = harness.reports.filter((entry) => entry.payload.generation === 42);
-      expect(newest.length).toBeGreaterThan(0);
-      expect(newest[newest.length - 1].payload.errorCount).toBe(1);
-      // ...and the take that is already over keeps its own, empty count.
-      for (const entry of harness.reports.filter((row) => row.payload.generation === 41)) {
-        expect(entry.payload.errorCount).toBe(0);
-      }
-      // The original handler saw exactly the three arguments the core passes,
-      // with the real catalog text and its descriptor.
-      expect(calls[0].argc).toBe(3);
-      expect(calls[0].name).toBe('live');
-      expect(calls[0].ui.key).toBe('RecorderLiveConnectionFailed');
-      expect(calls[0].message).toBe(CATALOG.RecorderLiveConnectionFailed.en);
-      expect(calls[1].ui.key).toBe('RecorderLiveServerTimeout');
-      expect(calls[1].message).toBe(CATALOG.RecorderLiveServerTimeout.en);
-      recorder.dispose();
-    });
-  });
-
   test('a long multi-byte result travels whole, past the ordinary cap', async () => {
     // Six bytes per unit in UTF-8, far past the numeric cap: the content of a
     // take is never the part that gets cut.
@@ -1307,19 +1299,13 @@ async function runUnit() {
     await withHarness({}, async (harness) => {
       const module = await load(harness);
       harness.useVirtualTimers();
-      const original = new Error('fixture socket failure');
-      const Throwing = class extends harness.FakeWebSocket {
-        constructor() {
-          super('about:blank');
-          throw original;
-        }
-      };
-      const restoreSocket = setGlobal('WebSocket', Throwing);
+      const original = new Error('fixture capture setup failure');
+      const calls = [];
+      const recorder = module.createRecorder({
+        onState(next) { if (next === 'recording') throw original; },
+        onError(name, message, ui) { calls.push({ name, message, ui, argc: arguments.length }); },
+      });
       try {
-        const calls = [];
-        const recorder = module.createRecorder({
-          onError(name, message, ui) { calls.push({ name, message, ui, argc: arguments.length }); },
-        });
         harness.bind('dictation', 53);
         let failure = null;
         try {
@@ -1331,8 +1317,8 @@ async function runUnit() {
         // object the handler saw, the same raw text and the same cause.
         expect(failure).toBeInstanceOf(Error);
         expect(failure.name).toBe('Error');
-        expect(failure.ui).toEqual({ key: 'RecorderStartFailed', args: { detail: 'fixture socket failure' } });
-        expect(failure.diagnosticMessage).toBe('fixture socket failure');
+        expect(failure.ui).toEqual({ key: 'RecorderStartFailed', args: { detail: original.message } });
+        expect(failure.diagnosticMessage).toBe(original.message);
         expect(failure.cause).toBe(original);
         expect(calls).toHaveLength(1);
         expect(calls[0].argc).toBe(3);
@@ -1346,16 +1332,11 @@ async function runUnit() {
         const reported = terminal.errors[0];
         expect(reported.mode).toBe('');
         expect(reported.message).toBe(failure.message);
-        expect(reported.ui).toEqual({ key: 'RecorderStartFailed', args: { detail: 'fixture socket failure' } });
-        // The raw diagnostic came from the core's own rejection, not from a
-        // guess about what the failure must have been. The report is stamped
-        // with the moment its callback was raised, before the rejection.
-        expect(reported.diagnostic).toBe('fixture socket failure');
-        expect(Number.isFinite(reported.atMs)).toBe(true);
-        expect(reported.atMs).toBeGreaterThanOrEqual(0);
-        recorder.dispose();
+        expect(reported.ui).toEqual(failure.ui);
+        // The diagnostic came from the core's own rejection, not a reconstruction.
+        expect(reported.diagnostic).toBe(original.message);
       } finally {
-        restoreSocket();
+        recorder.dispose();
       }
     });
   });

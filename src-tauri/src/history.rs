@@ -23,8 +23,7 @@
 //! window can say so instead of showing a history that quietly lost a take.
 //!
 //! The settings window owns the surface: it lists the entries, plays an entry's
-//! audio, re-runs recognition over it in the configured mode - the shared Live
-//! relay for `live`, the batch API for `smart` and `verbatim` - exports the
+//! audio, re-runs recognition through the currently selected provider, exports the
 //! decrypted FLAC through the native save dialog, deletes one entry or clears
 //! the history, and lowers the limit the store prunes to.
 //!
@@ -51,7 +50,8 @@ use crate::i18n::{self, MessageId, UiMessage};
 use crate::preferences::{self, PreferencesState, SettingsUiError};
 use crate::provider::Provider;
 use crate::secrets::{self, SecretKey};
-use crate::settings::RuntimeSnapshot;
+use crate::openai::{self, wav_from_pcm};
+use crate::settings::{ProviderRef, RuntimeSnapshot};
 
 /* -------------------------------------------------------------------------- */
 /* Names, sizes and formats                                                   */
@@ -67,8 +67,8 @@ const AUDIO_MAGIC: &[u8; 4] = b"SPA1";
 /// The first four bytes of `<id>.entry`, before the sealed JSON document.
 const ENTRY_MAGIC: &[u8; 4] = b"SPH1";
 
-/// The version of the entry document this build writes and accepts.
-const ENTRY_VERSION: u32 = 1;
+/// The entry format this build writes; version 1 did not store a method.
+const ENTRY_VERSION: u32 = 2;
 
 /// Bytes of one PCM16 sample.
 const BYTES_PER_SAMPLE: usize = 2;
@@ -185,6 +185,28 @@ fn detail_message(key: MessageId, detail: impl std::fmt::Display) -> UiMessage {
 /* The entry documents                                                        */
 /* -------------------------------------------------------------------------- */
 
+/// Provenance from the Rust snapshot pinned to recognition, not WebView input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "provider", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum HistoryMethod {
+    Gemini { mode: String },
+    Openai { id: String, name: String, cleanup: bool },
+}
+
+impl HistoryMethod {
+    pub(crate) fn from_snapshot(snapshot: &RuntimeSnapshot, cleanup_applied: bool) -> Self {
+        match snapshot.selected_provider() {
+            ProviderRef::Gemini => Self::Gemini { mode: snapshot.settings.mode.clone() },
+            ProviderRef::Connection(connection) => Self::Openai {
+                id: connection.id.clone(),
+                name: connection.name.clone(),
+                cleanup: cleanup_applied,
+            },
+            ProviderRef::Unavailable => unreachable!("an unavailable provider cannot start a take"),
+        }
+    }
+}
+
 /// One entry's metadata, exactly as it is sealed in `<id>.entry`.
 ///
 /// The names are the wire names the settings page reads, so the document is
@@ -193,7 +215,7 @@ fn detail_message(key: MessageId, detail: impl std::fmt::Display) -> UiMessage {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Metadata {
-    /// The format version; only [`ENTRY_VERSION`] is accepted.
+    /// The format version; version 1 and [`ENTRY_VERSION`] are accepted.
     version: u32,
     /// When the dictation started, in milliseconds since the Unix epoch. It is
     /// also the first half of the entry's id.
@@ -204,6 +226,8 @@ struct Metadata {
     text: String,
     /// Why nothing was recognized, when nothing was.
     error: Option<UiMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    method: Option<HistoryMethod>,
 }
 
 /// One entry as the store knows it: the id, and the metadata behind it.
@@ -231,6 +255,7 @@ impl StoredEntry {
             status,
             text: self.metadata.text,
             error: self.metadata.error,
+            method: self.metadata.method,
         }
     }
 }
@@ -311,7 +336,7 @@ impl HistoryStore {
         let document = self.read(id, "entry", ENTRY_MAGIC)?;
         let metadata: Metadata =
             serde_json::from_slice(&document).map_err(|_| HistoryError::Format)?;
-        if metadata.version != ENTRY_VERSION {
+        if !matches!((metadata.version, &metadata.method), (1, None) | (ENTRY_VERSION, Some(_))) {
             return Err(HistoryError::Format);
         }
         Ok(StoredEntry {
@@ -339,6 +364,7 @@ impl HistoryStore {
         pcm: &[u8],
         text: Option<&str>,
         error: Option<UiMessage>,
+        method: HistoryMethod,
     ) -> Result<(), HistoryError> {
         validate_id(id)?;
         let audio = Zeroizing::new(flac::encode_pcm(pcm)?);
@@ -351,6 +377,7 @@ impl HistoryStore {
                 duration_ms,
                 text: text.unwrap_or_default().to_owned(),
                 error: if text.is_some() { None } else { error },
+                method: Some(method),
             },
         })
     }
@@ -423,11 +450,14 @@ impl HistoryStore {
 
     /// Replaces one entry's text with the text of a successful retry. The
     /// failure reason goes away with the failure, and the audio stays.
-    pub(crate) fn replace_text(&self, id: &str, text: &str) -> Result<(), HistoryError> {
+    fn replace_text(&self, id: &str, text: String, method: HistoryMethod) -> Result<StoredEntry, HistoryError> {
         let mut entry = self.entry(id)?;
-        entry.metadata.text = text.to_owned();
+        entry.metadata.version = ENTRY_VERSION;
+        entry.metadata.text = text;
         entry.metadata.error = None;
-        self.write_entry(&entry)
+        entry.metadata.method = Some(method);
+        self.write_entry(&entry)?;
+        Ok(entry)
     }
 
     /// Removes one entry. An entry that is already gone is not an error: the
@@ -488,6 +518,7 @@ pub(crate) struct Take {
     started_utc_ms: u64,
     pcm: Mutex<Vec<u8>>,
     text: Mutex<Option<String>>,
+    method: Mutex<Option<HistoryMethod>>,
 }
 
 impl Take {
@@ -537,7 +568,7 @@ impl History {
     }
 
     /// Starts the take of a new dictation.
-    pub(crate) fn begin(&self, generation: u64) {
+    pub(crate) fn begin(&self, generation: u64, method: HistoryMethod) {
         let started_utc_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -548,6 +579,7 @@ impl History {
                 started_utc_ms,
                 pcm: Mutex::new(Vec::new()),
                 text: Mutex::new(None),
+                method: Mutex::new(Some(method)),
             }),
         );
     }
@@ -564,6 +596,13 @@ impl History {
     pub(crate) fn note_text(&self, generation: u64, text: &str) {
         if let Some(take) = self.take(generation) {
             *take.text.lock() = Some(text.to_owned());
+        }
+    }
+
+    /// Records the actual native recognition route, including fallback or cleanup.
+    pub(crate) fn note_method(&self, generation: u64, method: HistoryMethod) {
+        if let Some(take) = self.take(generation) {
+            *take.method.lock() = Some(method);
         }
     }
 
@@ -596,6 +635,7 @@ impl History {
         if self.store.is_none() {
             return;
         }
+        let method = take.method.lock().take().expect("an unfinished take has a method");
         let started_utc_ms = take.started_utc_ms;
         let duration_ms = pcm.len() as u64 / BYTES_PER_MS as u64;
         let id = format!("{started_utc_ms}-{generation}");
@@ -614,7 +654,7 @@ impl History {
                     let _io = history.io.lock();
                     match history.store.as_ref() {
                         Some(store) => store
-                            .save(&id, started_utc_ms, duration_ms, &pcm, text.as_deref(), stored_error)
+                            .save(&id, started_utc_ms, duration_ms, &pcm, text.as_deref(), stored_error, method)
                             .and_then(|()| store.prune(limit(&app))),
                         None => Ok(()),
                     }
@@ -722,6 +762,9 @@ where
 pub struct HistoryView {
     pub limit: u32,
     pub entries: Vec<HistoryEntryView>,
+    retry_provider: Option<String>,
+    retry_provider_id: Option<String>,
+    retry_disabled_reason: Option<UiMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_error: Option<UiMessage>,
 }
@@ -737,6 +780,7 @@ pub struct HistoryEntryView {
     pub duration_ms: u64,
     pub status: &'static str,
     pub text: String,
+    method: Option<HistoryMethod>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<UiMessage>,
 }
@@ -762,8 +806,16 @@ pub async fn history_list(
             .lock()
             .clone()
             .or_else(|| unreadable.then(|| UiMessage::new(MessageId::HistoryStorageFailed)));
+        let snapshot = app.state::<PreferencesState>().runtime.snapshot();
+        let (retry_provider, retry_disabled_reason) = match retry_provider(&snapshot) {
+            Ok(name) => (Some(name.to_owned()), None),
+            Err(error) => (None, Some(error)),
+        };
         Ok(HistoryView {
-            limit: limit(&app),
+            limit: snapshot.settings.history_limit,
+            retry_provider_id: retry_provider.as_ref().map(|_| snapshot.settings.provider.clone()),
+            retry_provider,
+            retry_disabled_reason,
             entries: entries
                 .into_iter()
                 .map(|entry| entry.view(retrying.as_deref()))
@@ -794,18 +846,19 @@ pub async fn history_audio(
     .await
 }
 
-/// Re-runs recognition over one entry's own audio with the mode the running
-/// configuration had when the retry started: `live` replays the take through
-/// the same Live relay, `smart` and `verbatim` stay on the batch API. The
-/// stored text is replaced only by a complete, non-empty result; a failure
-/// keeps the previous text.
+/// Re-runs one entry's audio with the provider selected when the retry starts.
+/// A complete, non-empty result replaces the text and method together; a
+/// failed transcription keeps the previous metadata.
 #[tauri::command]
 pub async fn history_retry(
     window: WebviewWindow,
     app: AppHandle,
     id: String,
+    expected_provider: String,
 ) -> Result<HistoryEntryView, SettingsUiError> {
     preferences::check_window(&window)?;
+    let state = app.state::<PreferencesState>();
+    let snapshot = retry_snapshot(&state.runtime, &expected_provider)?;
     let history = app.state::<History>();
     let store = store_of(&history)?;
     validate_id(&id).map_err(HistoryError::command)?;
@@ -824,29 +877,54 @@ pub async fn history_retry(
     let _ticket = RetryTicket(app.clone());
     changed(&app);
 
-    // The snapshot is captured before the first await: the whole retry - the
-    // mode, the ring, the vocabulary and the languages - is the revision Save
-    // had published when Retry was pressed. Its key is chosen only after the
-    // audio was successfully decoded, so a rejected take consumes no turn.
-    let state = app.state::<PreferencesState>();
-    let snapshot = state.runtime.snapshot();
+    // Hold the provider and all of its settings from the moment Retry starts.
+    // Gemini only consumes a key-ring turn after successfully decoding audio.
     let provider = Arc::clone(&state.provider);
     let io = Arc::clone(&history.io);
 
-    retry_stored_entry(store, io, id, provider, snapshot).await
+    let connections = app.state::<crate::backend::OpenAiRuntime>();
+    retry_stored_entry(store, io, id, provider, snapshot, &connections).await
 }
 
-/// Decodes one stored take, recognizes it with the snapshot's selected mode and
-/// commits a non-empty result. The caller has already pinned the snapshot; its
-/// one key is selected here only after the audio decoded. A failure never
-/// touches the entry.
+/// The exact snapshot used for a retry must be the one checked against the
+/// button. Otherwise a provider change could silently forward a recording.
+fn retry_snapshot(
+    runtime: &crate::settings::SharedRuntime,
+    expected_provider: &str,
+) -> Result<Arc<RuntimeSnapshot>, SettingsUiError> {
+    let snapshot = runtime.snapshot();
+    if snapshot.settings.provider != expected_provider {
+        return Err(SettingsUiError::new(
+            "HISTORY_PROVIDER_CHANGED",
+            UiMessage::new(MessageId::HistoryMethodProviderChanged),
+        ));
+    }
+    Ok(snapshot)
+}
+
+fn retry_provider(snapshot: &RuntimeSnapshot) -> Result<&str, UiMessage> {
+    match snapshot.selected_provider() {
+        ProviderRef::Gemini if !snapshot.keys.is_empty() => Ok("Gemini"),
+        ProviderRef::Connection(connection) => Ok(&connection.name),
+        ProviderRef::Gemini => Err(UiMessage::new(MessageId::RecorderMissingApiKey)),
+        ProviderRef::Unavailable => Err(UiMessage::new(MessageId::ConnectionProviderUnavailable)),
+    }
+}
+
+/// Decodes and recognizes a stored take through the pinned provider. Only a
+/// non-empty result reaches the metadata write.
 pub(crate) async fn retry_stored_entry(
     store: HistoryStore,
     io: Arc<Mutex<()>>,
     id: String,
     provider: Arc<Provider>,
     snapshot: Arc<RuntimeSnapshot>,
+    connections: &crate::backend::OpenAiRuntime,
 ) -> Result<HistoryEntryView, SettingsUiError> {
+    retry_provider(&snapshot).map_err(|ui| {
+        let code = if matches!(snapshot.selected_provider(), ProviderRef::Gemini) { "MISSING_API_KEY" } else { "PROVIDER_UNAVAILABLE" };
+        SettingsUiError::new(code, ui)
+    })?;
     let decoded = store.clone();
     let entry_id = id.clone();
     let pcm = run_blocking(move || {
@@ -857,20 +935,39 @@ pub(crate) async fn retry_stored_entry(
     })
     .await?;
 
-    let key = snapshot.keys.next_key().ok_or_else(|| {
-        SettingsUiError::new("MISSING_API_KEY", UiMessage::new(MessageId::RecorderMissingApiKey))
-    })?;
-    let text = recognize_retry(&provider, &snapshot, &key, pcm).await?;
+    let (mut text, cleanup_applied) = match snapshot.selected_provider() {
+        ProviderRef::Gemini => {
+            let key = snapshot.keys.next_key().expect("retry checked for Gemini keys");
+            (recognize_retry(&provider, &snapshot, &key, pcm).await?, false)
+        }
+        ProviderRef::Connection(connection) => {
+            let _permit = connections.try_admit().map_err(|error| SettingsUiError::new(error.code, error.ui))?;
+            let result = openai::recognize(
+                &connections.client,
+                &connections.locks,
+                &connection.recognize_params(),
+                &pcm,
+                &openai::CancelToken::default(),
+                &|_, _, _| {},
+            ).await.map_err(|error| {
+                let mut error = crate::backend::upstream_error(error, &connection.name, connection.language.is_some());
+                crate::backend::redact_api_error(&mut error, &snapshot, None);
+                SettingsUiError::new(error.code, error.ui)
+            })?;
+            (result.text, result.raw.is_some() && result.cleanup_error.is_none())
+        }
+        ProviderRef::Unavailable => unreachable!("retry checked provider availability"),
+    };
+    crate::backend::redact_string(&mut text, crate::backend::snapshot_keys(&snapshot));
     if text.trim().is_empty() {
         return Err(empty_retry_text());
     }
 
+    let method = HistoryMethod::from_snapshot(&snapshot, cleanup_applied);
     run_blocking(move || {
         let _io = io.lock();
-        store
-            .replace_text(&id, &text)
-            .map_err(HistoryError::command)?;
-        Ok(store.entry(&id).map_err(HistoryError::command)?.view(None))
+        let entry = store.replace_text(&id, text, method).map_err(HistoryError::command)?;
+        Ok(entry.view(None))
     })
     .await
 }
@@ -1046,27 +1143,6 @@ fn save_name(name: &str) -> String {
     }
 }
 
-/// A 16 kHz mono PCM16 WAV around `pcm`, which is what the batch endpoint
-/// takes: the 44-byte canonical RIFF header followed by the samples.
-fn wav_from_pcm(pcm: &[u8]) -> Vec<u8> {
-    let size = pcm.len() as u32;
-    let mut wav = Vec::with_capacity(44 + pcm.len());
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(size + 36).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&16_000u32.to_le_bytes());
-    wav.extend_from_slice(&32_000u32.to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());
-    wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&size.to_le_bytes());
-    wav.extend_from_slice(pcm);
-    wav
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1102,6 +1178,10 @@ mod tests {
         (0..2_000i16).flat_map(i16::to_le_bytes).collect()
     }
 
+    fn gemini_method() -> HistoryMethod {
+        HistoryMethod::Gemini { mode: "smart".to_owned() }
+    }
+
     #[test]
     fn a_saved_take_round_trips_through_its_sealed_files() {
         let fixture = Fixture::new();
@@ -1115,6 +1195,7 @@ mod tests {
                 &pcm,
                 None,
                 Some(UiMessage::new(MessageId::HistoryNotRecognized)),
+                gemini_method(),
             )
             .unwrap();
 
@@ -1122,6 +1203,7 @@ mod tests {
         assert!(!unreadable);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].clone().view(None).status, "failed");
+        assert_eq!(entries[0].clone().view(None).method, Some(gemini_method()));
 
         // The page plays exactly the FLAC stream the codec produced, and the
         // audio the retry decodes is the PCM that went in.
@@ -1138,20 +1220,22 @@ mod tests {
         let fixture = Fixture::new();
         fixture
             .0
-            .save("1-1", 1, 125, &pcm(), None, Some(UiMessage::new(MessageId::HistoryNotRecognized)))
+            .save("1-1", 1, 125, &pcm(), None, Some(UiMessage::new(MessageId::HistoryNotRecognized)), gemini_method())
             .unwrap();
-        fixture.0.replace_text("1-1", "recognized").unwrap();
+        let method = HistoryMethod::Openai { id: "aabbccddeeff".to_owned(), name: "Fixture".to_owned(), cleanup: true };
+        fixture.0.replace_text("1-1", "recognized".to_owned(), method.clone()).unwrap();
 
         let view = fixture.0.entry("1-1").unwrap().view(None);
         assert_eq!(view.status, "recognized");
         assert_eq!(view.text, "recognized");
+        assert_eq!(view.method, Some(method));
         assert!(view.error.is_none());
     }
 
     #[test]
     fn deleting_an_entry_removes_both_of_its_files() {
         let fixture = Fixture::new();
-        fixture.0.save("1-1", 1, 125, &pcm(), Some("text"), None).unwrap();
+        fixture.0.save("1-1", 1, 125, &pcm(), Some("text"), None, gemini_method()).unwrap();
         fixture.0.delete("1-1").unwrap();
 
         assert!(!fixture.0.path("1-1", "audio").unwrap().exists());
@@ -1159,7 +1243,7 @@ mod tests {
         // Deleting what is already gone is not a failure; rewriting it is.
         fixture.0.delete("1-1").unwrap();
         assert!(matches!(
-            fixture.0.replace_text("1-1", "text"),
+            fixture.0.replace_text("1-1", "text".to_owned(), gemini_method()),
             Err(HistoryError::Missing)
         ));
     }
@@ -1170,7 +1254,7 @@ mod tests {
         for started in 1..=3 {
             fixture
                 .0
-                .save(&format!("{started}-1"), started, 125, &pcm(), Some("text"), None)
+                .save(&format!("{started}-1"), started, 125, &pcm(), Some("text"), None, gemini_method())
                 .unwrap();
         }
         fixture.0.prune(2).unwrap();
@@ -1186,7 +1270,7 @@ mod tests {
     #[test]
     fn listing_removes_audio_without_its_entry() {
         let fixture = Fixture::new();
-        fixture.0.save("1-1", 1, 125, &pcm(), Some("text"), None).unwrap();
+        fixture.0.save("1-1", 1, 125, &pcm(), Some("text"), None, gemini_method()).unwrap();
         fs::write(fixture.0.path("4-1", "audio").unwrap(), b"orphan").unwrap();
 
         let (entries, unreadable) = fixture.0.list();
@@ -1212,13 +1296,26 @@ mod tests {
             "1-1.",
         ] {
             assert!(fixture.0.path(id, "entry").is_err());
-            assert!(fixture.0.save(id, 1, 1, &pcm(), None, None).is_err());
+            assert!(fixture.0.save(id, 1, 1, &pcm(), None, None, gemini_method()).is_err());
             assert!(fixture.0.read_audio(id).is_err());
-            assert!(fixture.0.replace_text(id, "text").is_err());
+            assert!(fixture.0.replace_text(id, "text".to_owned(), gemini_method()).is_err());
             assert!(fixture.0.delete(id).is_err());
         }
         // Nothing above created the directory.
         assert!(!fixture.0.dir.exists());
+    }
+
+    #[test]
+    fn a_legacy_entry_has_no_method_until_retry_rewrites_it() {
+        let fixture = Fixture::new();
+        let original = br#"{"version":1,"startedUtcMs":1,"durationMs":125,"text":"legacy","error":null}"#;
+        fixture.0.write("1-1", "entry", ENTRY_MAGIC, original).unwrap();
+        let view = fixture.0.entry("1-1").unwrap().view(None);
+        assert_eq!(view.text, "legacy");
+        assert_eq!(view.method, None);
+        let updated = fixture.0.replace_text("1-1", "updated".to_owned(), gemini_method()).unwrap();
+        assert_eq!(updated.metadata.version, ENTRY_VERSION);
+        assert_eq!(fixture.0.entry("1-1").unwrap().view(None).method, Some(gemini_method()));
     }
 
     #[test]
@@ -1250,6 +1347,111 @@ mod tests {
         assert_eq!(&wav[44..], &pcm);
     }
 
+    const FIXTURE_CONNECTION_ID: &str = "aabbccddeeff";
+    const FIXTURE_CONNECTION_KEY: &str = "FAKE_OPENAI_KEY";
+    const FIXTURE_GEMINI_KEY: &str = "FAKE_GEMINI_KEY";
+
+    fn connection_retry_snapshot(origin: &str, cleanup: bool, gemini_key: Option<&str>) -> Arc<RuntimeSnapshot> {
+        use crate::secrets::{CleanupCard, ConnectionCard, KeyRing};
+        use crate::settings::{Settings, DEFAULT_HISTORY_LIMIT};
+        let card = ConnectionCard {
+            name: "Fixture".to_owned(),
+            transcription_url: format!("{origin}/audio/transcriptions"),
+            models_url: None,
+            model: "asr".to_owned(),
+            language: None,
+            prompt: String::new(),
+            max_fragment_seconds: None,
+            cleanup: CleanupCard {
+                enabled: cleanup,
+                chat_url: Some(format!("{origin}/chat/completions")),
+                model: "edit".to_owned(),
+                instruction: "Capitalize and punctuate.".to_owned(),
+            },
+        };
+        let id = FIXTURE_CONNECTION_ID;
+        let endpoints = card.endpoints().unwrap();
+        let connection = card.validate(id.to_owned(), SecretKey::new(FIXTURE_CONNECTION_KEY.to_owned()), endpoints, &[]).unwrap();
+        let keys = gemini_key.into_iter().map(|value| Arc::new(SecretKey::new(value.to_owned()))).collect();
+        Arc::new(RuntimeSnapshot {
+            settings: Settings {
+                hotkey: "F2".to_owned(), mode: "live".to_owned(), provider: format!("conn:{id}"),
+                mute_during_recording: false, input_device: None, language: i18n::Language::En,
+                custom_vocabulary: Arc::default(), dictation_languages: Arc::default(), history_limit: DEFAULT_HISTORY_LIMIT,
+            },
+            keys: Arc::new(KeyRing::new(keys)), connections: Arc::from([Arc::new(connection)]), revision: 1,
+        })
+    }
+
+    #[test]
+    fn retry_rejects_a_button_from_before_the_provider_changed() {
+        let snapshot = connection_retry_snapshot("http://127.0.0.1:7777", false, None);
+        let runtime = crate::settings::SharedRuntime::new(Arc::clone(&snapshot));
+        let pinned = retry_snapshot(&runtime, &snapshot.settings.provider).unwrap_or_else(|error| panic!("{error}"));
+        let next = RuntimeSnapshot {
+            settings: crate::settings::Settings { provider: "gemini".to_owned(), ..snapshot.settings.clone() },
+            keys: Arc::clone(&snapshot.keys), connections: Arc::clone(&snapshot.connections), revision: 2,
+        };
+        runtime.publish(Arc::new(next));
+        let error = retry_snapshot(&runtime, &snapshot.settings.provider).err().unwrap();
+        let wire = serde_json::to_value(error).unwrap();
+        assert_eq!(wire["code"], "HISTORY_PROVIDER_CHANGED");
+        assert_eq!(wire["ui"]["key"], "HistoryMethodProviderChanged");
+        assert!(Arc::ptr_eq(&pinned, &snapshot));
+    }
+
+    async fn connection_retry_fixture(echo_keys: bool) {
+        use axum::{routing::post, Json, Router};
+        use serde_json::json;
+        use crate::backend::OpenAiRuntime;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let raw = if echo_keys { format!("Raw {FIXTURE_CONNECTION_KEY} {FIXTURE_GEMINI_KEY}") } else { "raw text".to_owned() };
+        let cleaned = if echo_keys { format!("Clean {FIXTURE_CONNECTION_KEY} {FIXTURE_GEMINI_KEY}.") } else { "Clean text.".to_owned() };
+        let fixture = Router::new()
+            .route("/audio/transcriptions", post(move || {
+                let raw = raw.clone();
+                async move { Json(json!({"text":raw})) }
+            }))
+            .route("/chat/completions", post(move || {
+                let cleaned = cleaned.clone();
+                async move { Json(json!({"choices":[{"message":{"content":cleaned}}]})) }
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+        let fixture = Fixture::new();
+        fixture.0.save("1-1", 1, 125, &pcm(), Some("earlier"), None, gemini_method()).unwrap();
+        let runtime = OpenAiRuntime::new();
+        for (cleanup, expected) in [(false, "Raw [redacted] [redacted]"), (true, "Clean [redacted] [redacted].")] {
+            if !cleanup && !echo_keys {
+                continue;
+            }
+            let snapshot = connection_retry_snapshot(&origin, cleanup, echo_keys.then_some(FIXTURE_GEMINI_KEY));
+            let view = retry_stored_entry(
+                fixture.0.clone(), Arc::new(Mutex::new(())), "1-1".to_owned(),
+                Arc::new(Provider::new()), snapshot, &runtime,
+            ).await.unwrap();
+            let expected = if echo_keys { expected } else { "Clean text." };
+            assert_eq!(view.text, expected);
+            let stored = fixture.0.entry("1-1").unwrap().view(None);
+            assert_eq!(stored.text, expected);
+            assert_eq!(stored.method, Some(HistoryMethod::Openai {
+                id: FIXTURE_CONNECTION_ID.to_owned(), name: "Fixture".to_owned(), cleanup,
+            }));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_connection_retry_without_gemini_keys_records_actual_cleanup() {
+        connection_retry_fixture(false).await;
+    }
+
+    #[tokio::test]
+    async fn retry_redacts_keys_echoed_by_transcription_or_cleanup() {
+        connection_retry_fixture(true).await;
+    }
+
     /// The retry path itself - a real sealed store, a real FLAC decode and the
     /// shared Live relay - against a fake provider. The batch endpoint is a
     /// counting listener, so "the Live mode never touches batch" is evidence,
@@ -1266,7 +1468,8 @@ mod tests {
         use tokio::net::TcpListener;
         use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-        use super::{pcm, Fixture};
+        use super::{gemini_method, pcm, Fixture};
+        use crate::backend::OpenAiRuntime;
         use super::super::{recognize_retry, retry_stored_entry, AUDIO_MAGIC};
         use crate::i18n::{Language, MessageId, UiMessage};
         use crate::provider::Provider;
@@ -1279,6 +1482,7 @@ mod tests {
             Settings {
                 hotkey: "Ctrl+Shift+Space".to_owned(),
                 mode: mode.to_owned(),
+                provider: "gemini".to_owned(),
                 mute_during_recording: false,
                 input_device: None,
                 language: Language::En,
@@ -1292,6 +1496,7 @@ mod tests {
             Arc::new(RuntimeSnapshot {
                 settings: settings(mode),
                 keys: ring,
+                connections: Arc::default(),
                 revision: 1,
             })
         }
@@ -1386,7 +1591,7 @@ mod tests {
             let pcm = pcm();
             fixture
                 .0
-                .save("1-1", 1, 125, &pcm, Some("stale text"), None)
+                .save("1-1", 1, 125, &pcm, Some("stale text"), None, gemini_method())
                 .unwrap();
             let audio_before = fixture.0.read_audio("1-1").unwrap();
 
@@ -1420,6 +1625,7 @@ mod tests {
                 "1-1".to_owned(),
                 provider,
                 snapshot,
+                &OpenAiRuntime::new(),
             )
             .await
             .expect("the live retry succeeds");
@@ -1501,6 +1707,7 @@ mod tests {
                     &pcm,
                     None,
                     Some(UiMessage::new(MessageId::HistoryNotRecognized)),
+                    gemini_method(),
                 )
                 .unwrap();
             let audio_before = fixture.0.read_audio("1-1").unwrap();
@@ -1535,6 +1742,7 @@ mod tests {
                 "1-1".to_owned(),
                 provider,
                 snapshot,
+                &OpenAiRuntime::new(),
             )
             .await
             .expect_err("a terminal error is not a retry result");
@@ -1557,7 +1765,7 @@ mod tests {
             let fixture = Fixture::new();
             fixture
                 .0
-                .save("1-1", 1, 125, &pcm(), Some("keep this"), None)
+                .save("1-1", 1, 125, &pcm(), Some("keep this"), None, gemini_method())
                 .unwrap();
 
             let (live_port, _log) = fake_live(move |frame| {
@@ -1581,6 +1789,7 @@ mod tests {
                 "1-1".to_owned(),
                 provider,
                 snapshot,
+                &OpenAiRuntime::new(),
             )
             .await
             .expect_err("an empty transcript is not committed");
@@ -1595,7 +1804,7 @@ mod tests {
             let fixture = Fixture::new();
             fixture
                 .0
-                .save("1-1", 1, 125, &pcm(), Some("keep this"), None)
+                .save("1-1", 1, 125, &pcm(), Some("keep this"), None, gemini_method())
                 .unwrap();
             fixture
                 .0
@@ -1613,6 +1822,7 @@ mod tests {
                 "1-1".to_owned(),
                 provider,
                 snapshot,
+                &OpenAiRuntime::new(),
             )
             .await
             .expect_err("a corrupt take is rejected");

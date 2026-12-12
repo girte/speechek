@@ -80,6 +80,7 @@ fn snapshot_with_keys(keys: &[&str], revision: u64) -> Arc<RuntimeSnapshot> {
         settings: Settings {
             hotkey: "F2".to_owned(),
             mode: "live".to_owned(),
+            provider: "gemini".to_owned(),
             mute_during_recording: false,
             input_device: None,
             language: Language::En,
@@ -92,6 +93,7 @@ fn snapshot_with_keys(keys: &[&str], revision: u64) -> Arc<RuntimeSnapshot> {
                 .map(|key| Arc::new(SecretKey::new((*key).to_owned())))
                 .collect(),
         )),
+        connections: Arc::default(),
         revision,
     })
 }
@@ -971,6 +973,47 @@ async fn content_of_an_unknown_shape_is_refused() {
     );
     let (status, text) = app.post(&body).await;
     assert!(accepted(&text), "{status}: {text}");
+}
+
+#[tokio::test]
+async fn connection_result_reports_validate_warning_keys_and_redact_retired_connection_keys() {
+    let scratch = Scratch::new("connection-content");
+    let app = app(&scratch).await;
+    let take = begin(&app.diagnostics, Owner::Lab, 24);
+    let id = "conn:123456abcdef";
+    let key = "synthetic-retired-connection-key";
+    let endpoint = crate::openai::Endpoint::parse("http://127.0.0.1:4175/audio/transcriptions").unwrap();
+    let mut snapshot = snapshot();
+    Arc::get_mut(&mut snapshot).unwrap().connections = Arc::new([Arc::new(crate::secrets::Connection {
+        id: "123456abcdef".to_owned(), name: "Fixture".to_owned(), transcription_url: endpoint,
+        models_url: None, key: SecretKey::new(key.to_owned()), model: "fixture-whisper".to_owned(),
+        language: None, prompt: String::new(), max_fragment_seconds: None,
+        cleanup: crate::secrets::CleanupConfig {
+            enabled: false, chat_url: None, model: String::new(), instruction: String::new(),
+        },
+    })]);
+    take.remember_snapshot(&snapshot);
+    drop(snapshot);
+    let error = json!({ "mode": id, "message": "synthetic", "atMs": 12.5 });
+    for (index, warning_key) in ["conn:123456ABCDEf", "conn:123456abcdef:raw", "smart"].into_iter().enumerate() {
+        let submitted = content_report("lab", 24, (index + 1) as u64, json!({
+            "results": {}, "errors": {}, "errorDetails": {}, "warnings": { (warning_key): {} },
+        }), std::slice::from_ref(&error));
+        let (status, text) = app.post(&submitted).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST.as_u16(), "{text}");
+        assert!(refused(&text, "invalid_report"), "{text}");
+    }
+    let submitted = content_report("lab", 24, 4, json!({
+        "results": { "conn:123456abcdef:raw": key },
+        "errors": { (id): "synthetic" },
+        "errorDetails": { (id): { "key": "UpstreamConnectionNotFound" } },
+        "warnings": { (id): { "code": "UPSTREAM_KEY", "message": format!("fixture {key}") } },
+    }), &[error]);
+    let (status, text) = app.post(&submitted).await;
+    assert_eq!(status, StatusCode::ACCEPTED.as_u16(), "{text}");
+    let stored = take_renderer(&app.diagnostics).result.unwrap();
+    assert_eq!(stored["results"]["conn:123456abcdef:raw"], "[redacted]");
+    assert_eq!(stored["warnings"][id]["message"], "fixture [redacted]");
 }
 
 #[tokio::test]

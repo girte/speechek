@@ -47,7 +47,7 @@ const TRANSCRIBE_URL = '/api/transcribe';
 const LIVE_MODE = 'live';
 const LIVE_FALLBACK_MODE = 'smart';
 const BATCH_MODES = ['smart', 'verbatim'];
-const VALID_MODES = new Set([LIVE_MODE, ...BATCH_MODES]);
+const CONNECTION_ID = /^conn:[0-9a-f]{12}$/;
 /** Every mode a session may run, in the order its results belong in. */
 const MODE_ORDER = [LIVE_MODE, ...BATCH_MODES];
 
@@ -70,7 +70,7 @@ const PCM16_PEAK = 32768;
 
 const noop = () => {};
 
-const emptyResult = () => ({ results: {}, errors: {}, errorDetails: {} });
+const emptyResult = () => ({ results: {}, errors: {}, errorDetails: {}, warnings: {} });
 
 /** A catalog descriptor: `{ key, args? }`, the wire shape of a UiMessage. */
 function uiMsg(key, args) {
@@ -186,10 +186,8 @@ export function createRecorder(handlers = {}) {
   let liveFinish = null;
   let liveDone = Promise.resolve();
 
-  /** Modes this session transcribes, canonical order; at least one. */
-  let modes = [LIVE_MODE];
+  let batchTargets = [];
   let needsLive = false;
-  let needsBatch = false;
   let errors = {};
   /** Descriptors behind `errors`, kept so a page can re-render after a switch. */
   let errorDetails = {};
@@ -476,16 +474,18 @@ export function createRecorder(handlers = {}) {
     pending = mine;
 
     const requested = Array.isArray(options?.modes) ? options.modes : [];
-    modes = MODE_ORDER.filter((name) => VALID_MODES.has(name) && requested.includes(name));
-    // A take without a usable mode list still records: it transcribes Live.
-    if (modes.length === 0) modes = [LIVE_MODE];
+    const modes = MODE_ORDER.filter((name) => requested.includes(name));
+    const providers = Array.isArray(options?.providers) ? options.providers : [];
+    batchTargets = BATCH_MODES.filter((name) => modes.includes(name));
+    for (const id of providers) {
+      if (typeof id === 'string' && CONNECTION_ID.test(id) && !batchTargets.includes(id)) batchTargets.push(id);
+    }
     sessionId = Number.isSafeInteger(options?.sessionId) && options.sessionId > 0 ? options.sessionId : null;
     needsLive = modes.includes(LIVE_MODE);
-    needsBatch = modes.some((name) => name !== LIVE_MODE);
     const external = options?.external === true;
 
     liveFallback = options?.liveFallback === true;
-    chunks = (needsBatch || (needsLive && liveFallback)) ? [] : null;
+    chunks = (batchTargets.length > 0 || (needsLive && liveFallback)) ? [] : null;
     samples = 0;
     queue = [];
     ready = false;
@@ -567,7 +567,9 @@ export function createRecorder(handlers = {}) {
   async function transcribe(name, wave) {
     const signal = abort?.signal;
     try {
-      const response = await fetch(withSession(`${TRANSCRIBE_URL}?mode=${name}`), {
+      const connection = CONNECTION_ID.test(name);
+      const target = connection ? `provider=${encodeURIComponent(name)}` : `mode=${name}`;
+      const response = await fetch(withSession(`${TRANSCRIBE_URL}?${target}`), {
         method: 'POST',
         headers: { 'Content-Type': 'audio/wav' },
         body: wave,
@@ -583,7 +585,10 @@ export function createRecorder(handlers = {}) {
       if (!response.ok) throw httpFailure(result, response.status);
       if (result === null) throw httpFailure(null, response.status, diagnosticOf(parseError));
       if (typeof result.text !== 'string' || !result.text.trim()) throw uiFailure(uiMsg('RecorderEmptyText'));
-      return { text: result.text };
+      if (!connection) return { text: result.text };
+      const warning = result.cleanupError;
+      if (warning && typeof warning.code === 'string' && isDescriptor(warning.ui)) return { text: result.text, warning };
+      return { text: result.text, raw: typeof result.raw === 'string' ? result.raw : undefined };
     } catch (cause) {
       // A request disposed with its take is not a transcription failure: the
       // session it belonged to is gone and no answer of it has anywhere to go.
@@ -618,9 +623,12 @@ export function createRecorder(handlers = {}) {
     clearTimeout(capTimer);
     capTimer = null;
     const results = {};
+    const warnings = {};
     try {
       await releaseCapture(); // final worklet chunk lands here, before Live end
       if (disposed) return emptyResult();
+      const wave = samples >= MIN_SAMPLES && batchTargets.length > 0 ? makeWave() : null;
+      const batch = wave && Promise.all(batchTargets.map((name) => transcribe(name, wave)));
       if (needsLive) {
         if (ready && socket?.readyState === WebSocket.OPEN) liveEnd();
         else if (socket?.readyState !== WebSocket.OPEN) {
@@ -634,16 +642,17 @@ export function createRecorder(handlers = {}) {
         }
         await closeSocket();
       }
+      if (disposed) return emptyResult();
       // A partial segment from a stream that then failed is not a result.
       if (liveFinal.some(Boolean) && !liveFailed) results.live = liveFinal.filter(Boolean).join(' ');
 
       if (samples < MIN_SAMPLES) {
         reportError('', uiMsg('RecorderTooShort'));
-        return { results, errors, errorDetails };
+        return { results, errors, errorDetails, warnings };
       }
 
       if (needsLive && liveFallback && liveFailed) {
-        const outcome = await transcribe(LIVE_FALLBACK_MODE, makeWave());
+        const outcome = await transcribe(LIVE_FALLBACK_MODE, wave ?? makeWave());
         if (disposed) return emptyResult();
         if (outcome.text) {
           results.live = outcome.text;
@@ -653,27 +662,27 @@ export function createRecorder(handlers = {}) {
         }
       }
 
-      if (needsBatch) {
-        const wave = makeWave();
-        const wanted = BATCH_MODES.filter((name) => modes.includes(name));
-        const outcomes = await Promise.all(wanted.map((name) => transcribe(name, wave)));
-        if (disposed) return emptyResult();
-        wanted.forEach((name, index) => {
-          const outcome = outcomes[index];
-          if (outcome.text) {
-            results[name] = outcome.text;
-            onFinal(name, outcome.text);
-          } else if (!outcome.aborted) {
-            reportError(name, outcome.ui, outcome.diagnostic);
-          }
-        });
-      }
-      return { results, errors, errorDetails };
+      const outcomes = batch ? await batch : null;
+      if (disposed) return emptyResult();
+      outcomes?.forEach((outcome, index) => {
+        const name = batchTargets[index];
+        if (outcome.aborted) return;
+        if (!outcome.text) {
+          reportError(name, outcome.ui, outcome.diagnostic);
+          return;
+        }
+        results[name] = outcome.text;
+        if (outcome.warning) warnings[name] = outcome.warning;
+        if (outcome.raw !== undefined) results[`${name}:raw`] = outcome.raw;
+        if (CONNECTION_ID.test(name)) onFinal(name, outcome.text, outcome.raw, outcome.warning);
+        else onFinal(name, outcome.text);
+      });
+      return { results, errors, errorDetails, warnings };
     } catch (cause) {
       const diagnostic = diagnosticOf(cause);
       const ui = isDescriptor(cause?.ui) ? cause.ui : uiMsg('RecorderStopFailed', { detail: diagnostic || uiMsg('RecorderUnknownCause') });
       reportError('', ui, diagnostic);
-      return { results, errors, errorDetails };
+      return { results, errors, errorDetails, warnings };
     } finally {
       chunks = null;
       samples = 0;
@@ -696,9 +705,8 @@ export function createRecorder(handlers = {}) {
 
   /**
    * Idempotent while a session is arming or recording.
-   * `modes` is the exact set of transcriptions a take produces - one entry for
-   * an ordinary dictation, all three for the laboratory - in canonical order
-   * live, smart, verbatim.
+   * `modes` selects Gemini transcriptions (Live only when explicitly selected),
+   * and `providers` selects independent OpenAI-compatible connection IDs.
    * `liveFallback: true` retains the whole take and retries failed Live with
    * Smart, publishing its text as the Live result rather than a partial stream.
    * `external: true` skips the microphone; the host then feeds `acceptPcmChunk`.
@@ -718,9 +726,9 @@ export function createRecorder(handlers = {}) {
   }
 
   /**
-   * Frame intake for capture owned elsewhere (a future native cpal source in the
-   * desktop webview). Frames are ignored while the internal microphone is
-   * attached, so two sources can never be mixed into one recording.
+   * Receives PCM frames from native microphone capture in the desktop app.
+   * Frames are ignored while the browser microphone is attached, so two
+   * sources can never be mixed into one recording.
    */
   function acceptPcmChunk(chunk) {
     if (disposed || stream || !(chunk instanceof Int16Array) || chunk.length === 0) return;

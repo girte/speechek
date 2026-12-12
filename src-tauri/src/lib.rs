@@ -82,6 +82,7 @@ compile_error!("dev-diagnostics requires a debug build");
 mod i18n;
 mod installer;
 mod live;
+mod openai;
 mod overlay;
 mod paste;
 mod preferences;
@@ -98,7 +99,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde::Serialize;
-use settings::{RuntimeSnapshot, SharedRuntime};
+use settings::{ProviderRef, RuntimeSnapshot, SharedRuntime};
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem},
@@ -171,11 +172,12 @@ const EVENT_DICTATION_STATE: &str = "speechek:dictation-state";
 const EVENT_SETTINGS_HOTKEY_KEY: &str = "speechek:settings-hotkey-key";
 
 /// The sections a settings request can name, as the value the watcher reads.
-/// The names the page sees are `general`, `keys`, `history` and `last`.
+/// The names the page sees are `general`, `providers`, `history`, `recognition` and `last`.
 const SECTION_LAST: u8 = 0;
 const SECTION_GENERAL: u8 = 1;
-const SECTION_KEYS: u8 = 2;
+const SECTION_PROVIDERS: u8 = 2;
 const SECTION_HISTORY: u8 = 3;
+const SECTION_RECOGNITION: u8 = 4;
 
 /// The launcher chord the settings document names could not be registered while
 /// the shell started. The shell then runs with the launcher disabled and opens
@@ -459,6 +461,84 @@ struct ShellState {
     text: Option<Arc<String>>,
     /// Exactly one hand-off per dictation, including a clipboard fallback.
     inserted: bool,
+    /// A cleanup warning may come back on screen only after a confirmed paste.
+    cleanup_warning_ready: bool,
+}
+
+/// Request side of the shell lifecycle. This is a leaf lock: the backend
+/// cannot wait on the session lock, which may be waiting on the UI thread.
+#[derive(Default)]
+pub(crate) struct RecognitionSessions {
+    dictation: Mutex<Option<DictationRecognition>>,
+    lab: Mutex<openai::CancelToken>,
+}
+
+struct DictationRecognition {
+    generation: u64,
+    cancel: openai::CancelToken,
+    result: Option<RecognitionMethod>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RecognitionMethod {
+    GeminiBatch(&'static str),
+    OpenAi { cleanup_applied: bool, cleanup_failed: bool },
+}
+
+impl RecognitionSessions {
+    fn pin(&self, generation: u64) {
+        let mut slot = self.dictation.lock();
+        if let Some(old) = slot.replace(DictationRecognition {
+            generation,
+            cancel: openai::CancelToken::new(),
+            result: None,
+        }) {
+            old.cancel.cancel();
+        }
+    }
+
+    fn retire(&self, generation: u64) {
+        let mut slot = self.dictation.lock();
+        if slot.as_ref().is_some_and(|take| take.generation == generation) {
+            slot.take().expect("matching dictation").cancel.cancel();
+        }
+    }
+
+    pub(crate) fn cancel_token_for(&self, generation: u64) -> Option<openai::CancelToken> {
+        self.dictation.lock().as_ref()
+            .filter(|take| take.generation == generation)
+            .map(|take| take.cancel.clone())
+    }
+
+    pub(crate) fn note_result(&self, generation: u64, result: RecognitionMethod) -> bool {
+        let mut slot = self.dictation.lock();
+        let Some(take) = slot.as_mut().filter(|take| take.generation == generation) else {
+            return false;
+        };
+        take.result = Some(result);
+        true
+    }
+
+    fn result(&self, generation: u64) -> Option<RecognitionMethod> {
+        self.dictation.lock().as_ref()
+            .filter(|take| take.generation == generation)
+            .and_then(|take| take.result)
+    }
+
+    pub(crate) fn lab_token(&self) -> openai::CancelToken {
+        self.lab.lock().clone()
+    }
+
+    fn close_lab(&self) {
+        std::mem::take(&mut *self.lab.lock()).cancel();
+    }
+
+    fn shutdown(&self) {
+        if let Some(take) = self.dictation.lock().take() {
+            take.cancel.cancel();
+        }
+        self.lab.lock().cancel();
+    }
 }
 
 /// Everything shared between the hotkey callback, the renderer commands, the
@@ -468,6 +548,7 @@ pub(crate) struct Inner {
     /// it starts under; an apply publishes a replacement that the following
     /// dictation picks up.
     runtime: Arc<SharedRuntime>,
+    recognition: Arc<RecognitionSessions>,
     /// Why the key container could not be read while the shell started, if it
     /// could not. The runtime carries an empty ring either way, and a press is
     /// refused with this reason until a key list is saved — never with a
@@ -749,6 +830,7 @@ impl Shell {
     fn new(runtime: Arc<SharedRuntime>, secrets_error: Option<String>) -> Self {
         Self(Arc::new(Inner {
             runtime,
+            recognition: Arc::default(),
             secrets_error,
             hotkey: Mutex::new(None),
             state: Mutex::new(ShellState::default()),
@@ -808,6 +890,7 @@ fn now_ms() -> u64 {
 /// waiting for the lock. The generation gate keeps an ended dictation from
 /// touching the one that replaced it.
 fn retire_dictation_locked(inner: &Inner, generation: u64) {
+    inner.recognition.retire(generation);
     inner.runtime.retire(generation);
     let mut state = inner.state.lock();
     if inner.generation.load(Ordering::SeqCst) == generation {
@@ -1096,7 +1179,7 @@ fn diagnostic_begin(
             // requests, its paste - is redacted by the handle against this ring,
             // so no producer has to hold a revision, or the session lock, to get
             // a redaction right.
-            handle.remember_keys(snapshot.keys.keys());
+            handle.remember_snapshot(snapshot);
             let _ = handle.redacted_content_json(ContentKind::RuntimeContext, &runtime_context(snapshot));
         }
     }
@@ -1281,7 +1364,7 @@ pub(crate) fn redact_capture_ui(
         capture::CaptureOwner::Lab(_) => inner.runtime.resolve(None),
     };
     if let Some(snapshot) = snapshot {
-        backend::redact_ui(ui, snapshot.keys.keys());
+        backend::redact_snapshot_ui(ui, &snapshot);
     }
 }
 
@@ -1361,16 +1444,16 @@ fn startup(app: &AppHandle, reservation: ReservedListener) {
     // the settings window can report it and a press can refuse with it. Nothing
     // falls back to a plain-text key file.
     let secrets_path = secrets::secrets_path(&config_path);
-    let (keys, secrets_error) = match secrets::load_secret_keys(&secrets_path) {
-        Ok(keys) => (keys, None),
-        Err(error) => (Arc::new(secrets::KeyRing::empty()), Some(error)),
+    let (keys, connections, secrets_error) = match secrets::load_secret_store(&secrets_path) {
+        Ok(store) => (store.keys, store.connections, None),
+        Err(error) => (Arc::new(secrets::KeyRing::empty()), Arc::default(), Some(error)),
     };
 
     // What the launcher will be asked to register, and whether a take could be
     // recognized at all. Both decide where the window opens if this start needs
     // one; neither is decided by the wrapped hotkey text alone.
     let hotkey = settings.hotkey.clone();
-    let usable_keys = secrets_error.is_none() && !keys.is_empty();
+    let has_providers = !keys.is_empty() || !connections.is_empty();
     let secrets_message = secrets_error.as_ref().map(|error| error.to_string());
 
     // One coherent configuration, built once: the backend serves every request
@@ -1378,9 +1461,12 @@ fn startup(app: &AppHandle, reservation: ReservedListener) {
     let runtime = Arc::new(SharedRuntime::new(Arc::new(RuntimeSnapshot {
         settings,
         keys,
+        connections,
         revision: 1,
     })));
     let provider = Arc::new(provider::Provider::new());
+    let openai = backend::OpenAiRuntime::new();
+    app.manage(openai.clone());
 
     // Before any webview: the renderer-facing commands reach for this state on
     // their first call, and the overlay is created a few lines below.
@@ -1416,10 +1502,19 @@ fn startup(app: &AppHandle, reservation: ReservedListener) {
     // window exists; `start` returns once that socket is accepting.
     #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
     app.manage(Arc::clone(&diagnostics));
+    let progress_app = app.clone();
+    let recognition = Arc::clone(&inner(app).recognition);
     let running = match backend::Backend::start(
         reservation,
         Arc::clone(&runtime),
         Arc::clone(&provider),
+        openai,
+        recognition,
+        Box::new(move |progress| {
+            let _ = progress_app.emit_to(
+                tauri::EventTarget::webview_window(OVERLAY_LABEL), "transcribe-progress", progress,
+            );
+        }),
         #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
         Arc::clone(&diagnostics),
     ) {
@@ -1468,8 +1563,8 @@ fn startup(app: &AppHandle, reservation: ReservedListener) {
     // take comes first, because without it nothing can be dictated at all; then
     // a launcher that is not registered. A start with both in order asks for no
     // window, and the tray is the only way in.
-    match (usable_keys, launcher_error.is_some()) {
-        (false, _) => request_settings(app, "keys"),
+    match (has_providers, launcher_error.is_some()) {
+        (false, _) => request_settings(app, "providers"),
         (true, true) => request_settings(app, "general"),
         (true, false) => {}
     }
@@ -1754,26 +1849,28 @@ fn toggle(app: &AppHandle, gate: &Arc<AtomicBool>) {
             // between publishes a newer revision for the next take and never
             // reaches this one.
             let snapshot = inner.runtime.snapshot();
-            if snapshot.keys.is_empty() {
-                // Nothing could recognize a take, so none is started: no
-                // microphone, no pill and no dictation to cancel. Instead the
-                // window is asked for on the section that ends the state — the
-                // press is the user saying the launcher is not doing anything,
-                // and a release build has no console where the reason could be
-                // read. The request is queued by the shell and shown by the
-                // watcher, so it costs a press no lock but the one it holds.
-                match &inner.secrets_error {
-                    Some(reason) => eprintln!("{APP_TITLE}: {reason} A dictation cannot start."),
-                    None => eprintln!(
-                        "{APP_TITLE}: no API key is saved yet, so a dictation cannot start."
-                    ),
+            if let Some(reason) = dictation_provider_refusal(&snapshot) {
+                // No capture begins when the selected provider cannot serve it.
+                // Opening settings is queued; a modal must not hold the session lock.
+                if reason == MessageId::ProviderUnavailable {
+                    let handle = app.clone();
+                    let language = snapshot.settings.language;
+                    let _ = app.run_on_main_thread(move || {
+                        show_ui(language, &UiMessage::new(reason), MB_ICONERROR);
+                        request_settings(&handle, "recognition");
+                    });
+                } else {
+                    if let Some(reason) = &inner.secrets_error {
+                        eprintln!("{APP_TITLE}: {reason} A dictation cannot start.");
+                    }
+                    request_settings(app, "providers");
                 }
-                request_settings(app, "keys");
                 return;
             }
             {
                 let mut state = inner.state.lock();
                 state.inserted = false;
+                state.cleanup_warning_ready = false;
                 state.snapshot = Some(snapshot);
             }
             inner.arm_started.store(now_ms(), Ordering::SeqCst);
@@ -1823,6 +1920,14 @@ fn toggle(app: &AppHandle, gate: &Arc<AtomicBool>) {
     }
 }
 
+fn dictation_provider_refusal(snapshot: &RuntimeSnapshot) -> Option<MessageId> {
+    match snapshot.selected_provider() {
+        ProviderRef::Gemini if snapshot.keys.is_empty() => Some(MessageId::MissingApiKey),
+        ProviderRef::Unavailable => Some(MessageId::ProviderUnavailable),
+        ProviderRef::Gemini | ProviderRef::Connection(_) => None,
+    }
+}
+
 /// Reveals the overlay and tells the renderer to start recording. The overlay
 /// is shown without taking the foreground, so the target window keeps it.
 fn arm_overlay(app: &AppHandle) -> Result<(), String> {
@@ -1840,7 +1945,7 @@ fn arm_overlay(app: &AppHandle) -> Result<(), String> {
     inner.generation.store(generation, Ordering::SeqCst);
     // The take of this dictation is opened before the renderer hears about it:
     // the very first frame its capture delivers already belongs to it.
-    app.state::<history::History>().begin(generation);
+    app.state::<history::History>().begin(generation, history::HistoryMethod::from_snapshot(&snapshot, false));
     // The take's own mode and revision: read from the revision it is about to
     // pin, and never from a newer one a save could publish while it runs. The
     // revision is pinned before the renderer hears about the dictation and
@@ -1849,9 +1954,13 @@ fn arm_overlay(app: &AppHandle) -> Result<(), String> {
     // handle the context is read from is the very revision that was pinned.
     #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
     let (mode, context_revision) = (
-        diagnostic_mode(&snapshot.settings.mode),
+        match snapshot.selected_provider() {
+            ProviderRef::Connection(_) => Mode::OpenAi,
+            _ => diagnostic_mode(&snapshot.settings.mode),
+        },
         Arc::clone(&snapshot),
     );
+    inner.recognition.pin(generation);
     inner.runtime.pin(generation, snapshot);
     // The take is opened after its revision is pinned and before the renderer
     // hears about the dictation, so its capture and every request of it find a
@@ -2444,8 +2553,9 @@ pub(crate) async fn finish_ui_apply(
 fn section_name(section: u8) -> &'static str {
     match section {
         SECTION_GENERAL => "general",
-        SECTION_KEYS => "keys",
+        SECTION_PROVIDERS => "providers",
         SECTION_HISTORY => "history",
+        SECTION_RECOGNITION => "recognition",
         _ => "last",
     }
 }
@@ -2501,8 +2611,9 @@ pub(crate) fn request_settings(app: &AppHandle, request: &str) {
             inner.pending_section.store(
                 match section {
                     "general" => SECTION_GENERAL,
-                    "keys" => SECTION_KEYS,
+                    "keys" | "providers" => SECTION_PROVIDERS,
                     "history" => SECTION_HISTORY,
+                    "recognition" => SECTION_RECOGNITION,
                     _ => SECTION_LAST,
                 },
                 Ordering::SeqCst,
@@ -2779,6 +2890,7 @@ fn lab_window_closed(app: &AppHandle) {
     let generation = {
         let _session = inner.session.lock();
         inner.lab_closed.store(true, Ordering::SeqCst);
+        inner.recognition.close_lab();
         let generation = take_lab_capture(&inner);
         if generation.is_some() {
             // The generation is closed before its capture is stopped: whatever
@@ -2987,6 +3099,7 @@ fn native_handle(app: &AppHandle) -> i64 {
 struct DictationContext {
     mode: String,
     session_id: u64,
+    provider: serde_json::Value,
 }
 
 /// Names the dictation the overlay has just been told to record.
@@ -3037,9 +3150,17 @@ async fn dictation_context(
                 ));
             }
         }
+        let provider = match snapshot.selected_provider() {
+            ProviderRef::Gemini => serde_json::json!({"id": "gemini", "kind": "gemini", "name": "Gemini"}),
+            ProviderRef::Connection(connection) => backend::connection_descriptor(connection, &snapshot),
+            ProviderRef::Unavailable => return Err(preferences::SettingsUiError::new(
+                "PROVIDER_UNAVAILABLE", UiMessage::new(MessageId::ProviderUnavailable),
+            )),
+        };
         Ok(DictationContext {
             mode: snapshot.settings.mode.clone(),
             session_id: generation,
+            provider,
         })
     })
     .await
@@ -3142,7 +3263,7 @@ async fn capture_finalizing(window: WebviewWindow, app: AppHandle, generation: u
     .await;
 }
 
-/// Ends the dictation only for an explicit `"success"` or `"error"` outcome.
+/// Ends the dictation, showing warnings only after a confirmed paste.
 ///
 /// The optional `error` is the renderer's own descriptor of why a take failed —
 /// the message it painted in the pill. The shell reads it as a catalog message
@@ -3163,7 +3284,7 @@ async fn finish_session(
     outcome: String,
     error: Option<serde_json::Value>,
 ) -> Result<(), UiError> {
-    if outcome != "success" && outcome != "error" {
+    if !matches!(outcome.as_str(), "success" | "error" | "cleanup_failed") {
         return Err(UiError::new(
             "INVALID_OUTCOME",
             UiMessage::new(MessageId::InvalidDictationOutcome),
@@ -3181,17 +3302,29 @@ async fn finish_session(
         if generation != inner.generation.load(Ordering::SeqCst) {
             return Ok(());
         }
-        {
+        let cleanup_warning = {
             let mut state = inner.state.lock();
             if state.phase == Phase::Idle {
                 return Ok(());
             }
             state.phase = Phase::Idle;
+            state.cleanup_warning_ready && outcome == "cleanup_failed"
+        };
+        let history = app.state::<history::History>();
+        if let Some(snapshot) = inner.runtime.resolve(Some(generation)) {
+            let method = match inner.recognition.result(generation) {
+                Some(RecognitionMethod::GeminiBatch(mode)) => history::HistoryMethod::Gemini { mode: mode.to_owned() },
+                Some(RecognitionMethod::OpenAi { cleanup_applied, .. }) => {
+                    history::HistoryMethod::from_snapshot(&snapshot, cleanup_applied)
+                }
+                None => history::HistoryMethod::from_snapshot(&snapshot, false),
+            };
+            history.note_method(generation, method);
         }
         // The take is over with the outcome the renderer reported, so its
         // history entry is sealed here, with the reason a failed take carried.
         let error = error.and_then(|value| serde_json::from_value::<UiMessage>(value).ok());
-        app.state::<history::History>().complete(&app, generation, error);
+        history.complete(&app, generation, error);
         inner.queued_stop.store(false, Ordering::SeqCst);
         // The shell's own terminal for this dictation, archived before the pin
         // is released and before the terminal rises. The renderer reported the
@@ -3252,7 +3385,7 @@ async fn finish_session(
                 },
             );
         }
-        if outcome == "error" {
+        if outcome == "error" || cleanup_warning {
             overlay::show_error(&app, generation);
         } else {
             overlay::hide_now(&app, generation);
@@ -3702,8 +3835,8 @@ fn paste_may_begin(inner: &Inner, generation: u64) -> bool {
 /// paste: it stayed up while the take was recorded and recognized, and nothing of
 /// the hand-over is meant to be visible.
 ///
-/// Returns `inserted` or `copied_fallback` — both leave the text in the clipboard
-/// — or an `Err` when somebody else owns the clipboard by then (their copy is
+/// Returns `inserted`, `cleanup_failed` (confirmed paste of the raw result),
+/// `copied_fallback`, or an `Err` when somebody else owns the clipboard by then (their copy is
 /// left untouched) or the text could not be written at all. The text stays in
 /// memory until the next dictation replaces it.
 #[tauri::command]
@@ -3875,8 +4008,15 @@ async fn insert_text(
             ));
         }
     };
-    inner.state.lock().text = Some(kept);
-    Ok(settled.as_str())
+    let outcome = settled.as_str();
+    let cleanup_failed = outcome == "inserted" && matches!(
+        inner.recognition.result(generation),
+        Some(RecognitionMethod::OpenAi { cleanup_failed: true, .. })
+    );
+    let mut state = inner.state.lock();
+    state.text = Some(kept);
+    state.cleanup_warning_ready = cleanup_failed;
+    Ok(if cleanup_failed { "cleanup_failed" } else { outcome })
 }
 
 /* -------------------------------------------------------------------------- */
@@ -3971,6 +4111,12 @@ pub fn run() {
             preferences::settings_clear_keys,
             preferences::settings_check_keys,
             preferences::settings_apply_keys,
+            preferences::settings_apply_connection,
+            preferences::settings_delete_connection,
+            preferences::settings_check_connection,
+            preferences::settings_list_connection_models,
+            preferences::settings_reveal_connection_key,
+            preferences::settings_set_connections_dirty,
             preferences::settings_close,
             preferences::settings_action,
             preferences::settings_update_hotkey,
@@ -4025,6 +4171,10 @@ pub fn run() {
             }
             // The port and the backend's runtime thread go first; the windows and
             // the microphone are already gone by the time this event arrives.
+            if let Some(shell) = app.try_state::<Shell>() {
+                shell.0.shutdown.store(true, Ordering::SeqCst);
+                shell.0.recognition.shutdown();
+            }
             let running = app
                 .try_state::<BackendState>()
                 .and_then(|state| state.0.lock().take());
@@ -4073,6 +4223,31 @@ mod tests {
     #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
     use std::time::{Duration, SystemTime};
 
+    #[test]
+    fn selected_connection_admits_dictation_without_any_gemini_key() {
+        let inner = idle_inner();
+        let initial = inner.runtime.snapshot();
+        let mut settings = initial.settings.clone();
+        let id = "123456abcdef";
+        settings.provider = format!("conn:{id}");
+        let connection = Arc::new(crate::secrets::Connection {
+            id: id.into(), name: "Fixture".into(),
+            transcription_url: crate::openai::Endpoint::parse("http://127.0.0.1:4175/audio/transcriptions").unwrap(),
+            models_url: None, key: crate::secrets::SecretKey::new("synthetic-native-key".into()),
+            model: "fixture-whisper".into(), language: None, prompt: String::new(), max_fragment_seconds: None,
+            cleanup: crate::secrets::CleanupConfig {
+                enabled: false, chat_url: None, model: String::new(), instruction: String::new(),
+            },
+        });
+        let mut configured = RuntimeSnapshot {
+            settings, keys: Arc::clone(&initial.keys), connections: Arc::new([connection]), revision: 2,
+        };
+        assert_eq!(super::dictation_provider_refusal(&configured), None);
+        configured.connections = Arc::default();
+        assert_eq!(super::dictation_provider_refusal(&configured), Some(crate::i18n::MessageId::ProviderUnavailable));
+        assert_eq!(super::dictation_provider_refusal(&initial), Some(crate::i18n::MessageId::MissingApiKey));
+    }
+
     /// The settings window is told `dictation_active`, and its lab button is
     /// disabled, for exactly the phases a dictation is in — from the arming until
     /// the hand-over is over, and never for `Idle`. A phase added later has to be
@@ -4101,6 +4276,7 @@ mod tests {
             settings: Settings {
                 hotkey: "F2".to_owned(),
                 mode: "live".to_owned(),
+                provider: "gemini".to_owned(),
                 mute_during_recording: false,
                 input_device: None,
                 language: crate::i18n::Language::En,
@@ -4109,6 +4285,7 @@ mod tests {
                 history_limit: crate::settings::DEFAULT_HISTORY_LIMIT,
             },
             keys: Arc::new(KeyRing::empty()),
+            connections: Arc::default(),
             revision: 1,
         }));
         let inner = Shell::new(Arc::new(runtime), None).0;
@@ -4259,6 +4436,7 @@ mod tests {
             settings: Settings {
                 hotkey: "F2".to_owned(),
                 mode: "live".to_owned(),
+                provider: "gemini".to_owned(),
                 mute_during_recording: false,
                 input_device: None,
                 language: crate::i18n::Language::En,
@@ -4267,6 +4445,7 @@ mod tests {
                 history_limit: crate::settings::DEFAULT_HISTORY_LIMIT,
             },
             keys: Arc::new(KeyRing::empty()),
+            connections: Arc::default(),
             revision: 1,
         }));
         Shell::new(Arc::new(runtime), None).0
@@ -4501,6 +4680,7 @@ mod tests {
             settings: Settings {
                 hotkey: "F2".to_owned(),
                 mode: "live".to_owned(),
+                provider: "gemini".to_owned(),
                 mute_during_recording: false,
                 input_device: None,
                 language: crate::i18n::Language::En,
@@ -4509,6 +4689,7 @@ mod tests {
                 history_limit: crate::settings::DEFAULT_HISTORY_LIMIT,
             },
             keys: Arc::new(KeyRing::empty()),
+            connections: Arc::default(),
             revision: 1,
         }));
         Shell::new(Arc::new(runtime), None).0
@@ -4699,6 +4880,7 @@ mod tests {
             settings: Settings {
                 hotkey: "Ctrl+Shift+F9".to_owned(),
                 mode: "verbatim".to_owned(),
+                provider: "gemini".to_owned(),
                 mute_during_recording: true,
                 input_device: Some("wasapi:card-two".to_owned()),
                 language: crate::i18n::Language::Ru,
@@ -4707,6 +4889,7 @@ mod tests {
                 history_limit: crate::settings::DEFAULT_HISTORY_LIMIT,
             },
             keys: Arc::new(KeyRing::empty()),
+            connections: Arc::default(),
             revision: 2,
         }));
         assert_ne!(

@@ -48,6 +48,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
+use base64::Engine as _;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
@@ -155,8 +156,9 @@ pub enum Mode {
     Live,
     Smart,
     Verbatim,
-    /// The laboratory window's side-by-side comparison of the three modes.
+    /// The laboratory window's side-by-side comparison of providers and modes.
     Comparison,
+    OpenAi,
 }
 
 /// How a take ended. The variants are ranked, and a terminal outcome may only
@@ -261,6 +263,7 @@ pub enum Route {
     Live,
     Smart,
     Verbatim,
+    OpenAi,
 }
 
 /// What one upstream send carried. Only non-audio sends reach the journal per
@@ -974,7 +977,7 @@ struct SessionEntry {
     meta_tx: SyncSender<PendingEvent>,
     content_budget: Arc<ContentBudget>,
     /// Borrowed secret handles from every request revision of this take; never serialized.
-    redaction_keys: Mutex<Vec<Arc<crate::secrets::SecretKey>>>,
+    redaction_keys: Mutex<KnownRedactors>,
     capture: CaptureAtomics,
     /// This take's own failure class, readable even when its record cannot be
     /// written. The sink keeps its own copy for the operator.
@@ -1050,7 +1053,7 @@ impl SessionEntry {
             capture_pool: Mutex::new(Some(free_rx)),
             meta_tx,
             content_budget,
-            redaction_keys: Mutex::new(Vec::new()),
+            redaction_keys: Mutex::new(KnownRedactors::default()),
             capture: CaptureAtomics::default(),
             error: Mutex::new(None),
             requests: Mutex::new(HashMap::new()),
@@ -1479,6 +1482,31 @@ impl SessionEntry {
 // The handles
 // ---------------------------------------------------------------------------
 
+/// Retain the handles that own the keys without copying any key material.
+#[derive(Default)]
+struct KnownRedactors {
+    gemini: Vec<Arc<crate::secrets::SecretKey>>,
+    connections: Vec<Arc<crate::secrets::Connection>>,
+}
+
+impl KnownRedactors {
+    fn keys(&self) -> impl Iterator<Item = &str> + Clone {
+        self.gemini.iter().map(|key| key.as_str()).chain(self.connection_keys())
+    }
+
+    fn connection_keys(&self) -> impl Iterator<Item = &str> + Clone {
+        self.connections.iter().map(|connection| connection.key.as_str())
+    }
+}
+
+fn remember_handles<T>(known: &mut Vec<Arc<T>>, found: &[Arc<T>]) {
+    for value in found {
+        if !known.iter().any(|old| Arc::ptr_eq(old, value)) {
+            known.push(Arc::clone(value));
+        }
+    }
+}
+
 /// The shell's handle on one open take. Cloneable, and free of paths and
 /// secrets: it holds the registry entry and nothing else.
 #[derive(Clone)]
@@ -1488,22 +1516,24 @@ pub struct SessionHandle {
 
 impl SessionHandle {
     /// Lab requests may use different revisions; keep their redactors until sealing.
-    pub(crate) fn remember_keys(&self, keys: &[Arc<crate::secrets::SecretKey>]) {
+    pub(crate) fn remember_snapshot(&self, snapshot: &crate::settings::RuntimeSnapshot) {
         let mut known = self.entry.redaction_keys.lock();
-        for key in keys {
-            if !known.iter().any(|old| Arc::ptr_eq(old, key)) {
-                known.push(Arc::clone(key));
-            }
-        }
+        remember_handles(&mut known.gemini, snapshot.keys.keys());
+        remember_handles(&mut known.connections, &snapshot.connections);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remember_keys(&self, keys: &[Arc<crate::secrets::SecretKey>]) {
+        remember_handles(&mut self.entry.redaction_keys.lock().gemini, keys);
     }
 
     pub(crate) fn redact_renderer_content(&self, report: &mut RendererReport) {
         let keys = self.entry.redaction_keys.lock();
         if let Some(result) = report.result.as_mut() {
-            crate::backend::diagnostic_redact_value(result, &keys);
+            redaction::diagnostic_redact_value(result, keys.keys());
         }
         for error in &mut report.errors {
-            crate::backend::diagnostic_redact_value(error, &keys);
+            redaction::diagnostic_redact_value(error, keys.keys());
         }
     }
 
@@ -1511,7 +1541,7 @@ impl SessionHandle {
     pub fn redacted_content_json(&self, kind: ContentKind, body: &serde_json::Value) -> bool {
         let rendered = {
             let keys = self.entry.redaction_keys.lock();
-            crate::backend::diagnostic_json(body, &keys)
+            redaction::redact_owned(body.to_string(), keys.keys())
         };
         self.entry.push_content(None, None, kind, ContentFormat::Json, rendered)
     }
@@ -1774,15 +1804,71 @@ impl Drop for RequestState {
     }
 }
 
+#[cfg(test)]
+pub(crate) const OPAQUE_FIXTURE_CONNECTION_KEY: &str = "fixture-connection-key";
+
 #[derive(Clone)]
 pub struct RequestTrace {
     state: Arc<RequestState>,
 }
 
 impl RequestTrace {
-    /// Full, already-redacted evidence owned by this request and mode.
+    /// Full evidence owned by this request and mode. The Gemini producers
+    /// already redacted their own key ring; also cover recognized connection keys.
     pub fn content(&self, kind: ContentKind, format: ContentFormat, body: String) -> bool {
+        let body = {
+            let known = self.state.entry.redaction_keys.lock();
+            if self.state.route == Route::OpenAi {
+                redaction::redact_owned(body, known.keys())
+            } else if known.connections.is_empty() {
+                body
+            } else {
+                redaction::redact_owned(body, known.connection_keys())
+            }
+        };
         self.state.entry.push_content(Some(self.state.id), Some(self.state.route), kind, format, body)
+    }
+
+    /// Covers the request's pinned Gemini ring and every retained connection
+    /// key before base64 encoding. Do not pass the encoded envelope through the
+    /// text redactor: a coincidental match could alter the archived bytes.
+    pub(crate) fn opaque_content(
+        &self,
+        kind: ContentKind,
+        input: &[u8],
+        gemini: &[Arc<crate::secrets::SecretKey>],
+        envelope: impl FnOnce(String) -> serde_json::Value,
+    ) -> bool {
+        let safe = {
+            let known = self.state.entry.redaction_keys.lock();
+            let keys = gemini.iter().map(|key| key.as_str()).chain(known.connection_keys());
+            redaction::diagnostic_bytes(input, keys)
+        };
+        let encoded = base64::engine::general_purpose::STANDARD.encode(safe.as_ref());
+        self.state.entry.push_content(
+            Some(self.state.id), Some(self.state.route), kind, ContentFormat::Json,
+            envelope(encoded).to_string(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remember_opaque_fixture_connection(&self) {
+        use crate::secrets::{CleanupConfig, Connection, SecretKey};
+
+        self.state.entry.redaction_keys.lock().connections.push(Arc::new(Connection {
+            id: "123456abcdef".to_owned(),
+            name: "Fixture".to_owned(),
+            transcription_url: crate::openai::Endpoint::parse("http://127.0.0.1:4175/audio/transcriptions").unwrap(),
+            models_url: None,
+            key: SecretKey::new(OPAQUE_FIXTURE_CONNECTION_KEY.to_owned()),
+            model: "fixture-whisper".to_owned(),
+            language: None,
+            prompt: String::new(),
+            max_fragment_seconds: None,
+            cleanup: CleanupConfig {
+                enabled: false, chat_url: None, model: String::new(), instruction: String::new(),
+            },
+        }));
     }
 
     /// An observation was not captured whole; do not present its archive as complete.

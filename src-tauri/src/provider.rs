@@ -58,8 +58,8 @@ use serde_json::{json, Value};
 
 use crate::backend::{redact, ApiError};
 #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
-use crate::backend::{diagnostic_bytes, diagnostic_json, diagnostic_text};
-#[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
+use crate::backend::{diagnostic_json, diagnostic_text};
+#[cfg(all(test, debug_assertions, feature = "dev-diagnostics"))]
 use base64::Engine as _;
 #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
 use crate::diagnostics::{
@@ -174,7 +174,7 @@ impl Provider {
     /// behavior as [`Provider::new`], with both loopback bases given
     /// explicitly. It reads no process environment, so a fixture never has to
     /// mutate one and two fixtures can never race on it.
-    #[cfg(all(test, debug_assertions, feature = "dev-diagnostics"))]
+    #[cfg(all(test, debug_assertions, any(feature = "test-provider", feature = "dev-diagnostics")))]
     pub fn for_test(http_base: &str, wss_base: &str) -> Self {
         Provider {
             http: reqwest::Client::new(),
@@ -880,22 +880,13 @@ fn note_body(
             );
         }
         Err(_) => {
-            // Byte evidence is redacted before it is encoded and serialized
-            // directly: the JSON redactor must not be handed an already-encoded
-            // span, where a known key could match the base64 by coincidence.
-            let safe = diagnostic_bytes(body, keys);
-            traced.content(
-                ContentKind::ProviderResponse,
-                ContentFormat::Json,
-                json!({
-                    "status": status,
-                    "stage": stage,
-                    "encoding": "base64",
-                    "data": base64::engine::general_purpose::STANDARD.encode(safe.as_ref()),
-                    "bytes": body.len(),
-                })
-                .to_string(),
-            );
+            traced.opaque_content(ContentKind::ProviderResponse, body, keys, |data| json!({
+                "status": status,
+                "stage": stage,
+                "encoding": "base64",
+                "data": data,
+                "bytes": body.len(),
+            }));
         }
     }
 }
@@ -1514,7 +1505,7 @@ mod tests {
     #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
     use crate::diagnostics::{
         BatchStage, Diagnostics, Event, Meta, Mode as DiagMode, Outcome, Owner, Policy, Route,
-        SessionHandle, SessionKey,
+        SessionHandle, SessionKey, OPAQUE_FIXTURE_CONNECTION_KEY,
     };
 
     /// One open take of this test's own, with the trace its request records
@@ -2390,7 +2381,7 @@ mod tests {
         // body's valid UTF-8 span is really exercised, exactly as it is in a
         // real request.
         let keys = vec![Arc::new(SecretKey::new(SYNTHETIC_KEY.to_owned()))];
-        let mut raw = format!("{{\"error\":\"{SYNTHETIC_KEY}\"").into_bytes();
+        let mut raw = format!("{{\"error\":\"{SYNTHETIC_KEY} {OPAQUE_FIXTURE_CONNECTION_KEY}\"").into_bytes();
         raw.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x9F]);
         let port = head_then_bytes_server(
             format!(
@@ -2402,6 +2393,7 @@ mod tests {
         );
         let provider = Provider::for_test("http://127.0.0.1:1", "ws://127.0.0.1:1");
         let (diagnostics, trace) = sink();
+        trace.remember_opaque_fixture_connection();
         let request = provider
             .http
             .post(format!("http://127.0.0.1:{port}/v1beta/interactions"));
@@ -2454,7 +2446,7 @@ mod tests {
         // Byte for byte: the redacted prefix and the exact non-text tail. A
         // lossy comparison could hide a changed octet, so the whole buffer is
         // compared as bytes.
-        let mut expected = format!("{{\"error\":\"[redacted]\"").into_bytes();
+        let mut expected = b"{\"error\":\"[redacted] [redacted]\"".to_vec();
         expected.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x9F]);
         assert_eq!(
             decoded, expected,
@@ -2465,10 +2457,9 @@ mod tests {
             &[0xFF, 0xFE, 0x00, 0x9F],
             "the octets that are not text survive exactly"
         );
-        assert!(
-            !String::from_utf8_lossy(&decoded).contains(SYNTHETIC_KEY),
-            "the key is not anywhere in the archived bytes"
-        );
+        for key in [SYNTHETIC_KEY, OPAQUE_FIXTURE_CONNECTION_KEY] {
+            assert!(!String::from_utf8_lossy(&decoded).contains(key));
+        }
         // A complete body that is not text is not a lost observation, and the
         // recognition path is exactly what it was.
         assert!(

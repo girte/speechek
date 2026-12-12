@@ -28,9 +28,9 @@ Windows 11, no subscription, no local models, no powerful GPU.
 
 1. Put the cursor where the text should go: a chat, an email, a document, a prompt box.
 2. Press **F2** and talk. A small pill on the screen shows that Speechek is listening.
-3. Press **F2** again. Gemini recognizes the recording, and Speechek pastes the finished text into the field.
+3. Press **F2** again. Your selected provider recognizes the recording, and Speechek pastes the finished text into the field.
 
-Changed your mind halfway? Press **Esc**. The recording is dropped, nothing gets pasted, and your clipboard stays as it was. Audio that has already reached Gemini can't be called back, though.
+Changed your mind halfway? Press **Esc**. The recording is dropped, nothing gets pasted, and your clipboard stays as it was. Audio already sent to a provider can't be called back.
 
 ## Why Speechek
 
@@ -40,7 +40,9 @@ Changed your mind halfway? Press **Esc**. The recording is dropped, nothing gets
 
 **✨ Ready-to-use text, no local models.** The Smart modes drop filler words and format your speech by meaning, so you can send it as a message or drop it into a document. Nothing to download, no powerful GPU to buy.
 
-**🎛️ Three modes, so you don't force every task into one style.** Recognition while you speak, a cleaned-up version after you stop, or your exact words. See below.
+**🎛️ Three Gemini modes, so you don't force every task into one style.** Recognition while you speak, a cleaned-up version after you stop, or your exact words. See below.
+
+Already have a compatible speech recognition server? You can also [add an OpenAI-compatible connection](docs/user-guide.md#openai-compatible-connections) and use it instead of Gemini.
 
 ## Three modes
 
@@ -52,7 +54,7 @@ Changed your mind halfway? Press **Esc**. The recording is dropped, nothing gets
 
 If Live Smart's result is incomplete, Speechek processes the whole retained recording in Smart mode after you stop. This can add processing time and uses Gemini quota; if it fails, nothing is pasted. See [Live Smart details](docs/user-guide.md#recognition-modes-and-the-lab).
 
-Not sure which one fits you? Open **Settings → General settings → Compare modes in real time**, record once, and see all three results side by side. Keep in mind that one take there is three Gemini requests against your quota.
+Not sure which one fits you? Go to **Settings → General → Open laboratory**. Record once and compare all applied providers side by side, including Gemini's three modes when you have keys. A lab recording sends a request to every provider shown.
 
 ## Get started
 
@@ -86,12 +88,12 @@ If Gemini rejects the key chosen for a dictation, that dictation ends with an er
 
 ### 3. Add the key to Speechek
 
-Speechek lives in the system tray and has no main window. Right-click its icon → **Settings** → **API keys** tab → paste the key (several keys go one per line) → **Apply keys**.
+Speechek lives in the system tray and has no main window. On first run it opens **Providers**. To get there again, right-click the tray icon → **Settings** → **Providers**. Open the **Gemini · Google API** card, paste the key (several keys go one per line) and click **Apply keys**.
 
 **Check keys** confirms that a key can reach the Gemini API. It doesn't show how much quota is left.
 
 > [!TIP]
-> Pressed F2 before adding a key? Speechek opens this settings window for you instead of recording.
+> Pressed F2 before setting up a provider? Speechek opens settings instead of recording.
 
 ### 4. Dictate
 
@@ -105,41 +107,32 @@ Cursor in a text field → **F2** → speak → **F2**. That's it.
 | **Esc** | Cancel the current dictation before the text is pasted |
 | **Ctrl+V** | Paste manually when the pill says **Copied — paste manually**: the text is already on your clipboard |
 
-Want a different key? Type it in **Settings → General settings → Hotkey**, for example `Ctrl+Shift+Space`, and press Enter.
+Want a different key? Type it in **Settings → General → Hotkey**, for example `Ctrl+Shift+Space`, and press Enter.
 
 ## Settings
 
-The interface language selector in the Settings header (English or Русский) changes the interface instantly, without a restart. The **?** beside its label shows help. The **General settings** tab applies right away too:
+The language selector in the Settings header (English or Русский) changes the interface right away. The window has four sections:
 
-- **Recognition mode**: Live Smart, Smart or Verbatim.
-- **Dictation language**: Auto-detect (default), or one or two languages Gemini should expect — for example Russian plus English (US) for Russian speech with English terms. It's a recognition hint, not a translation; it works in all three modes and in the lab and applies from the next recording.
-- **Microphone**: the system default or a specific device.
-- **Mute sound while recording**: silences Windows playback while the microphone is on and restores it afterwards. Off by default.
-- **Start Speechek when signing in to Windows.**
-- **Hotkey.**
-- **Custom vocabulary**: words and phrases recognition should lean toward — names, brands, terms and abbreviations as they should be spelled, one per line. It works in Live Smart, Smart and Verbatim and in the lab, and it biases recognition rather than replacing text. Leaving the field or pressing Ctrl+Enter (plain Enter adds a line) saves the list; it applies from the next recording and can be edited during a dictation. Up to 1000 terms, and Google recommends keeping the list at 100 or fewer.
-
-API keys are different: they take effect only after you click **Apply keys**.
-
-The **Recording history** tab keeps your last 5, 10, 20 or 50 dictations (10 by default). Expand a recording to listen, read the full text, retry recognition or save the audio; the copy and trash icons are available even when the row is collapsed. History is always on; Esc-cancelled, lab and too-short recordings aren't saved. See [Recording history](docs/user-guide.md#recording-history) for retention, deletion and export privacy.
-
-History **Retry** follows the recognition mode selected when you click it: Live Smart replays the saved audio through Live; Smart and Verbatim use their respective batch modes. A history Live retry never silently switches to batch Smart. Ordinary dictation's recovery behaviour is unchanged.
+- **Recognition**: choose the **Provider** for your next recording. With Gemini selected, you can also set **Recognition mode**, **Dictation language** and **Custom vocabulary**.
+- **Providers**: manage Gemini keys and [OpenAI-compatible connections](docs/user-guide.md#openai-compatible-connections). Click **Apply keys** or **Apply** to save changes to a card.
+- **General**: set the **Hotkey**, **Microphone**, muting during recording and startup at sign-in. Use **Open laboratory** to compare providers.
+- **History**: see the provider used and keep your last 5, 10, 20 or 50 dictations (10 by default). Expand a recording to listen, save the audio or recognize it again with the currently selected provider. Cancelled, lab and too-short recordings aren't saved. See [Recording history](docs/user-guide.md#recording-history) for retention, deletion and export privacy.
 
 <details>
-<summary>Screenshot: the settings window</summary>
+<summary>Screenshot: an earlier settings window</summary>
 
-<img src="docs/images/settings-en.png" width="560" alt="Speechek settings window, General settings tab">
+<img src="docs/images/settings-en.png" width="560" alt="An earlier version of the Speechek settings window">
 
 </details>
 
 ## Privacy and limits
 
 > [!IMPORTANT]
-> Speechek works through the cloud: your speech — and the custom vocabulary list, if you set one — is sent to Google for recognition. On the Free Tier, Google may use what you send to improve its products, and that includes human review. Don't dictate anything confidential.
+> With Gemini, your speech and custom vocabulary go to Google. On the Free Tier, Google may use what you send to improve its products, including human review. With your own connection, speech goes to the server you configured. Its owner decides what happens to the audio. Don't dictate confidential material unless you trust the provider with it.
 
-- You need an internet connection, a microphone and a country where the [Gemini API is available](https://ai.google.dev/gemini-api/docs/available-regions). There is no offline mode.
+- You need a microphone and access to your recognition server. Gemini needs an internet connection and a country where the [Gemini API is available](https://ai.google.dev/gemini-api/docs/available-regions). Speechek itself doesn't run a local recognition model.
 - Your API keys are encrypted with Windows DPAPI for your user account and stored in `%APPDATA%\Speechek\secrets.bin`, never as plain text. Speechek keeps your last dictations (10 by default), audio and recognized text, in `%APPDATA%\Speechek\history`, encrypted with Windows DPAPI for your user account and stored only on this computer. Only a separate debug Development build with the explicit `dev-diagnostics` feature can additionally keep a plaintext local archive of the audio and the full recognition content, see [Development diagnostics](#development-diagnostics-debug-builds-only).
-- The custom vocabulary is plain text in `settings.json`, never in `secrets.bin`, and it is sent to Google with every recording, in all three modes.
+- The custom vocabulary is plain text in `settings.json`, not in `secrets.bin`. It is sent only to Gemini, in all three modes.
 - The Free Tier, quotas and available models are up to Google and can change. On a paid project, requests may be billed.
 - Several keys don't make a failed request succeed: if Gemini rejects a key, Speechek doesn't retry on another one.
 
@@ -150,14 +143,14 @@ The full details, including what Speechek can and can't guarantee, are in the [u
 <details>
 <summary><b>Is it really free?</b></summary>
 
-The app is free and open source (MIT). Recognition runs on your own Gemini key, and on the Free Tier Google doesn't charge for these models within its quotas. If you turn on billing for the project, requests may be billed.
+The app is free and open source (MIT). On the Free Tier, Google doesn't charge for its Gemini models within the applicable quotas. If you enable billing, requests may be billed. For an OpenAI-compatible connection, check the server owner's terms and prices.
 
 </details>
 
 <details>
 <summary><b>Why do I need my own key?</b></summary>
 
-Speechek has no servers of its own. The app on your PC sends the audio straight to Gemini under your Google project, so the free quota is yours and nobody sits in between.
+Speechek has no recognition servers of its own. With Gemini, it sends audio directly to Google under your project, so the free quota is yours. With a connection, it uses your key for the server you configured.
 
 </details>
 
@@ -178,7 +171,7 @@ If Speechek can't confirm the paste, the pill shows **Copied — paste manually*
 <details>
 <summary><b>Does it work offline?</b></summary>
 
-No. Recognition happens on Google's side, so Speechek needs the internet.
+Gemini needs internet access. You can connect to a compatible server running on your own computer, but Speechek doesn't run a recognition model itself.
 
 </details>
 

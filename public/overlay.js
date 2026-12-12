@@ -163,6 +163,7 @@ async function boot() {
     unlisteners.push(await tauri.event.listen(EVENT_PCM_FRAME, onPcmFrame));
     unlisteners.push(await tauri.event.listen(EVENT_MIC_ERROR, onMicError));
     unlisteners.push(await tauri.event.listen(EVENT_MUTE_WARNING, onMuteWarning));
+    unlisteners.push(await tauri.event.listen('transcribe-progress', onTranscribeProgress));
   } catch (error) {
     shell = false;
     console.error('speechek overlay: the shell did not accept an event listener', error);
@@ -258,11 +259,29 @@ function isLive(active) {
   return Boolean(active) && active === session && !active.finished;
 }
 
+function onTranscribeProgress(event) {
+  const active = session;
+  const progress = event?.payload;
+  if (!isLive(active) || active.phase !== 'transcribing' || active.provider.kind !== 'openai'
+      || progress?.generation !== active.generation) return;
+  if (progress.stage === 'cleanup') {
+    active.progress = { key: 'OverlayProgressCleanup' };
+  } else if (progress.stage === 'fragment' && progress.total > 1 && active.progress?.key !== 'OverlayProgressCleanup') {
+    // The transport reports completed fragments before each new request.
+    const done = progress.done + 1;
+    if (done <= (active.progress?.args.done ?? 0)) return;
+    active.progress = { key: 'OverlayProgressFragment', args: { done, total: progress.total } };
+  } else return;
+  renderProgress(active, 'transcribing');
+}
+
 async function beginSession(generation) {
   handledGeneration = generation;
   const active = {
     generation,
     mode: '',
+    provider: null,
+    progress: null,
     sessionId: null,
     phase: 'starting',
     sampled: false,
@@ -296,11 +315,15 @@ async function beginSession(generation) {
     finishError(active, contextError || { key: 'OverlayContextFailed' }, MIC_FAILED);
     return;
   }
-  if (!MODES.has(context?.mode) || !Number.isSafeInteger(context.sessionId) || context.sessionId <= 0) {
+  const provider = context?.provider;
+  const gemini = provider?.kind === 'gemini' && provider.id === 'gemini';
+  const connection = provider?.kind === 'openai' && /^conn:[0-9a-f]{12}$/.test(provider.id) && typeof provider.name === 'string';
+  if ((!gemini && !connection) || !MODES.has(context.mode) || !Number.isSafeInteger(context.sessionId) || context.sessionId <= 0) {
     finishError(active, { key: 'OverlayUnknownMode' }, MIC_FAILED);
     return;
   }
   active.mode = context.mode;
+  active.provider = provider;
   active.sessionId = context.sessionId;
   // The mode is known only now, so the arming line is repainted with it.
   render('arming');
@@ -320,7 +343,13 @@ async function beginSession(generation) {
     // open one of its own: `external` makes `acceptPcmChunk` the only way audio
     // reaches it, and no capture of this page ever touches a device. The session
     // tag keeps every request of this take on the snapshot the shell pinned.
-    await ensureRecorder().start({ modes: [active.mode], external: true, sessionId: active.sessionId, liveFallback: true });
+    await ensureRecorder().start({
+      modes: gemini ? [active.mode] : [],
+      providers: connection ? [provider.id] : [],
+      external: true,
+      sessionId: active.sessionId,
+      liveFallback: gemini,
+    });
   } catch (cause) {
     if (!isLive(active)) return;
     // The capture never opened: nothing was recorded, so nothing is inserted.
@@ -471,8 +500,7 @@ function settle(active, report, failure) {
   active.settled = true;
   const results = report && typeof report === 'object' ? report.results : null;
   const errors = report && typeof report === 'object' ? report.errors : null;
-  // Only the configured mode is a result: a dictation carries exactly one mode.
-  const text = typeof results?.[active.mode] === 'string' ? results[active.mode].trim() : '';
+  const text = results?.[resultKey(active)]?.trim() ?? '';
   if (text) {
     void insertText(active, text);
     return;
@@ -480,8 +508,12 @@ function settle(active, report, failure) {
   finishError(active, reportedError(errors, report?.errorDetails, active) || failure || active.error || NO_TEXT);
 }
 
+function resultKey(active) {
+  return active.provider.kind === 'openai' ? active.provider.id : active.mode;
+}
+
 function reportedError(errors, errorDetails, active) {
-  for (const name of [active.mode, '']) {
+  for (const name of [resultKey(active), '']) {
     if (errorDetails?.[name]) return { ui: errorDetails[name], message: errors?.[name] };
     const message = errors?.[name];
     if (typeof message === 'string' && message.trim()) return message.trim();
@@ -500,6 +532,7 @@ async function insertText(active, text) {
   if (!isLive(active)) return;
   // The shell types the text, or leaves it on the clipboard for one manual paste.
   if (outcome === 'copied_fallback') finishCopied(active);
+  else if (outcome === 'cleanup_failed') finishCleanupFailed(active);
   else if (outcome === 'inserted') finishSuccess(active);
   else finishError(active, { key: 'OverlayUnknownInsertionResult' }, { key: 'OverlayNotPasted' });
 }
@@ -532,6 +565,12 @@ function finishCopied(active) {
   if (!finish(active)) return;
   render('copied');
   void finishShell(active, 'error', null);
+}
+
+function finishCleanupFailed(active) {
+  if (!finish(active)) return;
+  render('warning', { message: { key: 'OverlayCleanupFailed', args: { name: active.provider.name } }, detail: '' });
+  void finishShell(active, 'cleanup_failed');
 }
 
 /**
@@ -884,7 +923,7 @@ function message(state) {
 function detail(state) {
   if (state === 'error') return t('OverlayNotPasted');
   if (state === 'copied') return t('OverlayClipboardText');
-  return t(MODE_KEYS[display.mode] ?? MODE_KEYS.live);
+  return display.providerName ?? t(MODE_KEYS[display.mode] ?? MODE_KEYS.live);
 }
 
 /**
@@ -902,7 +941,8 @@ function render(state, options = {}) {
   // Only a real change is written: repeated renders of one state are not
   // transitions, and nothing else should have to filter them out.
   if (overlay.dataset.state !== state) overlay.dataset.state = state;
-  display = { state, options, mode: session?.mode || 'live', warning: warningLine(state) };
+  const providerName = session?.provider?.kind === 'openai' ? session.provider.name : null;
+  display = { state, options, mode: session?.mode || 'live', providerName, warning: warningLine(state) };
   renderText();
   if (state === 'idle') void refreshLanguageSnapshot();
 }
@@ -923,7 +963,7 @@ function renderProgress(active, state) {
     render('error', { message: active.error });
     return;
   }
-  render(state);
+  render(state, state === 'transcribing' && active.progress ? { message: active.progress } : undefined);
 }
 
 function retainSessionError(active, error) {

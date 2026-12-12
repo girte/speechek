@@ -4,9 +4,12 @@
 //! https://aistudio.google.com/docs/models/gemini-transcribe-1#supported-languages
 //! https://aistudio.google.com/docs/models/gemini-transcribe-live-1#supported-languages
 
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
 use serde::Serialize;
 
-use crate::i18n::MessageId;
+use crate::i18n::{self, Language, MessageId, UiMessage};
 
 /// One language the dictation-language pickers offer: the code sent to Gemini and
 /// the catalog key of its display name.
@@ -111,6 +114,51 @@ pub fn is_supported(code: &str) -> bool {
     DICTATION_LANGUAGES.iter().any(|language| language.code == code)
 }
 
+/// Cached per interface language: views only borrow the sorted localized picklist.
+pub(crate) fn connection_language_options(language: Language) -> &'static [DictationLanguage] {
+    static EN: LazyLock<Vec<DictationLanguage>> = LazyLock::new(|| sorted_connection_languages(Language::En));
+    static RU: LazyLock<Vec<DictationLanguage>> = LazyLock::new(|| sorted_connection_languages(Language::Ru));
+    match language {
+        Language::En => &EN,
+        Language::Ru => &RU,
+    }
+}
+
+fn sorted_connection_languages(language: Language) -> Vec<DictationLanguage> {
+    let mut localized: Vec<_> = connection_languages()
+        .map(|entry| (i18n::render(language, &UiMessage::new(entry.label)), entry))
+        .collect();
+    localized.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    localized.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// OpenAI-compatible endpoints accept the ISO 639-1 base code only.
+fn connection_languages() -> impl Iterator<Item = DictationLanguage> {
+    let mut seen = HashSet::new();
+    DICTATION_LANGUAGES.iter().filter_map(move |language| {
+        let code = language.code.split('-').next()?;
+        if code.len() != 2 || !seen.insert(code) {
+            return None;
+        }
+        let label = match code {
+            "ar" => MessageId::ConnectionLanguageAr,
+            "bn" => MessageId::ConnectionLanguageBn,
+            "en" => MessageId::ConnectionLanguageEn,
+            "es" => MessageId::ConnectionLanguageEs,
+            "pa" => MessageId::ConnectionLanguagePa,
+            "pt" => MessageId::ConnectionLanguagePt,
+            "sd" => MessageId::ConnectionLanguageSd,
+            "sw" => MessageId::ConnectionLanguageSw,
+            _ => language.label,
+        };
+        Some(DictationLanguage { code, label })
+    })
+}
+
+pub(crate) fn connection_language_supported(code: &str) -> bool {
+    code.len() == 2 && DICTATION_LANGUAGES.iter().any(|entry| entry.code.split('-').next() == Some(code))
+}
+
 /// A list the document may store: at most [`MAX_DICTATION_LANGUAGES`], each code
 /// supported and spelled exactly as the table spells it (case-sensitive), no
 /// repeats. Empty means Auto-detect.
@@ -127,6 +175,22 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{is_valid_list, DICTATION_LANGUAGES};
+
+    #[test]
+    fn connection_picklists_deduplicate_and_sort_base_codes_in_each_language() {
+        use super::{connection_language_options, connection_language_supported, i18n, Language, UiMessage};
+        for language in [Language::En, Language::Ru] {
+            let options = connection_language_options(language);
+            let codes: HashSet<_> = options.iter().map(|entry| entry.code).collect();
+            assert_eq!(options.len(), codes.len());
+            assert!(codes.contains("en") && codes.contains("ru"));
+            assert!(codes.iter().all(|code| code.len() == 2 && connection_language_supported(code)));
+            let labels: Vec<_> = options.iter().map(|option| i18n::render(language, &UiMessage::new(option.label))).collect();
+            assert!(labels.is_sorted());
+        }
+        assert!(!connection_language_supported("en-US"));
+        assert!(!connection_language_supported("ru-RU"));
+    }
 
     fn list(codes: &[&str]) -> Vec<String> {
         codes.iter().map(|code| (*code).to_owned()).collect()

@@ -32,6 +32,8 @@
 //! the key container; none of that belongs on the thread that drives the
 //! WebView, and none of it may run while a UI callback waits.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -43,7 +45,8 @@ use tauri::{AppHandle, Emitter as _, Manager as _, WebviewWindow};
 use zeroize::Zeroizing;
 
 use crate::provider::{KeyCheckOutcome, Provider};
-use crate::secrets::{self, KeyRing, SecretKey, SecretStoreError};
+use crate::openai::{self, Origin, TransportError};
+use crate::secrets::{self, CardError, Connection, ConnectionCard, KeyRing, SecretKey, SecretStoreError};
 use crate::settings::{self, RuntimeSnapshot, Settings, SharedRuntime};
 use crate::i18n::{self, Language, MessageId, UiMessage};
 
@@ -57,7 +60,8 @@ pub(crate) const SETTINGS_LABEL: &str = "settings";
 
 /// The sections the page can be opened on, as the native request spells them.
 const SECTION_GENERAL: &str = "general";
-const SECTION_KEYS: &str = "keys";
+const SECTION_PROVIDERS: &str = "providers";
+const SECTION_RECOGNITION: &str = "recognition";
 const SECTION_HISTORY: &str = "history";
 const SECTION_LAST: &str = "last";
 
@@ -89,6 +93,12 @@ pub struct SettingsUiError {
     field: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     line: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
+    #[serde(rename = "confirmationToken", skip_serializing_if = "Option::is_none")]
+    confirmation_token: Option<String>,
 }
 
 impl SettingsUiError {
@@ -101,6 +111,9 @@ impl SettingsUiError {
             ui,
             field: None,
             line: None,
+            name: None,
+            host: None,
+            confirmation_token: None,
         }
     }
 
@@ -169,9 +182,11 @@ pub struct SettingsView {
     pub runtime_revision: u64,
     /// The values the page shows for the two form sections.
     pub settings: Settings,
-    /// Whether the key section holds a list that still needs a decision before
-    /// the window may be dropped: viewing the saved list, or retyping it, is
-    /// not a change and never sets this.
+    pub provider: String,
+    providers: ProvidersView,
+    connection_languages: &'static [crate::dictation_language::DictationLanguage],
+    default_cleanup_instruction: Cow<'static, str>,
+    /// Whether any provider draft needs a decision before the window closes.
     pub dirty: bool,
     /// Number of keys the displayed list holds.
     pub key_count: usize,
@@ -208,6 +223,55 @@ pub struct SettingsView {
     pub autostart_enabled: Option<bool>,
     /// The languages the dictation-language pickers offer, with their catalog keys.
     pub dictation_language_options: &'static [crate::dictation_language::DictationLanguage],
+}
+
+#[derive(Clone)]
+struct ProvidersView {
+    gemini_available: bool,
+    connections: Arc<[Arc<Connection>]>,
+}
+
+impl std::fmt::Debug for ProvidersView {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("ProvidersView")
+            .field("gemini_available", &self.gemini_available)
+            .field("connection_count", &self.connections.len())
+            .finish()
+    }
+}
+
+impl Serialize for ProvidersView {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+        #[derive(Serialize)]
+        struct GeminiView {
+            id: &'static str,
+            kind: &'static str,
+            name: &'static str,
+            available: bool,
+        }
+        #[derive(Serialize)]
+        struct ConnectionView<'a> {
+            id: String,
+            kind: &'static str,
+            available: bool,
+            has_key: bool,
+            #[serde(flatten)]
+            card: ConnectionCard<&'a str>,
+        }
+        let mut providers = serializer.serialize_seq(Some(self.connections.len() + 1))?;
+        providers.serialize_element(&GeminiView { id: "gemini", kind: "gemini", name: "Gemini", available: self.gemini_available })?;
+        for connection in self.connections.iter() {
+            providers.serialize_element(&ConnectionView {
+                id: format!("conn:{}", connection.id),
+                kind: "openai",
+                available: true,
+                has_key: true,
+                card: connection.card(),
+            })?;
+        }
+        providers.end()
+    }
 }
 
 /// One input device the settings window may choose between. `id` is the
@@ -401,8 +465,8 @@ struct PersistUndo {
 enum KeyPlan {
     /// The saved list stands: nothing to write for this role.
     Keep,
-    /// Write this list.
-    Replace(Vec<Arc<SecretKey>>),
+    /// Write both roles of a readable container.
+    Replace(Vec<Arc<SecretKey>>, Arc<[Arc<Connection>]>),
     /// Put back the ciphertext the container had while it was still unreadable.
     RestoreOpaque(Vec<u8>),
     /// Make sure no container exists, because there was none.
@@ -414,12 +478,23 @@ impl KeyPlan {
     fn writes_container(&self) -> bool {
         !matches!(self, KeyPlan::Keep)
     }
+
+    fn encode(&self) -> Result<Option<Option<Vec<u8>>>, SettingsUiError> {
+        Ok(match self {
+            Self::Replace(keys, connections) => Some(Some(secrets::encode_secret_store(keys, connections).map_err(|_| {
+                SettingsUiError::new("SAVE_FAILED", UiMessage::new(MessageId::SaveEncryptFailed))
+            })?)),
+            Self::RestoreOpaque(bytes) => Some(Some(bytes.clone())),
+            Self::RestoreAbsent => Some(None),
+            Self::Keep => None,
+        })
+    }
 }
 
 /// Which slice of the configuration one apply owns. Internal: a command's
 /// contract fixes it, and the page never passes it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ApplyScope {
+#[derive(Clone, Copy)]
+enum ApplyScope<'a> {
     /// The general form: mode, mute, device, language, dictation languages.
     General,
     /// The chord the page typed in the hotkey field.
@@ -428,6 +503,26 @@ enum ApplyScope {
     Keys,
     /// The custom vocabulary the page typed in its vocabulary field.
     Vocabulary,
+    /// Replace the connections and update the provider only on a selected deletion.
+    Connections(&'a Arc<[Arc<Connection>]>, Option<ConnectionApply<'a>>),
+}
+
+/// The exact card and opaque bytes the user was asked to replace. Unlike origin
+/// permission, this decision is a one-shot challenge and is never remembered as consent.
+struct VaultReplacement {
+    token: String,
+    revision: u64,
+    existing: bool,
+    connection: Arc<Connection>,
+    before: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct ConnectionApply<'a> {
+    existing: bool,
+    connection: &'a Arc<Connection>,
+    token: Option<&'a str>,
+    challenge: Option<&'a VaultReplacement>,
 }
 
 /// The page's editing session. Owned by [`PreferencesState`]; every command
@@ -444,6 +539,10 @@ struct SettingsDraft {
     raw_keys: Option<Zeroizing<String>>,
     /// The user confirmed that an empty list is meant to clear the saved keys.
     clear_confirmed: bool,
+    connections_dirty: bool,
+    /// Pending and approved confirmations for this window's full origins.
+    origin_confirmations: HashMap<(String, Origin), bool>,
+    vault_replacement: Option<VaultReplacement>,
 }
 
 impl SettingsDraft {
@@ -453,6 +552,9 @@ impl SettingsDraft {
             revision: 1,
             raw_keys: None,
             clear_confirmed: false,
+            connections_dirty: false,
+            origin_confirmations: HashMap::new(),
+            vault_replacement: None,
         }
     }
 }
@@ -623,12 +725,9 @@ impl PreferencesState {
         )
     }
 
-    /// Whether the draft holds a key list that needs a decision before the
-    /// window may be dropped. This is the same rule the view reports, so a
-    /// close cannot refuse a draft the page draws as clean.
-    fn keys_need_decision(&self, draft: &SettingsDraft) -> bool {
-        let snapshot = self.runtime.snapshot();
-        self.key_reading(draft, &snapshot).changed
+    /// Whether any provider draft needs a close or quit decision.
+    fn providers_need_decision(&self, draft: &SettingsDraft) -> bool {
+        draft.connections_dirty || self.key_reading(draft, &self.runtime.snapshot()).changed
     }
 
     /// Which section a fresh draft should open on: the section a pending open
@@ -637,11 +736,15 @@ impl PreferencesState {
         let mut pending = self.pending_section.lock();
         let requested = pending.clone();
         *pending = SECTION_LAST.to_owned();
-        if requested == SECTION_GENERAL || requested == SECTION_KEYS || requested == SECTION_HISTORY {
+        if requested == "keys" {
+            return SECTION_PROVIDERS.to_owned();
+        }
+        if matches!(requested.as_str(), SECTION_GENERAL | SECTION_RECOGNITION | SECTION_PROVIDERS | SECTION_HISTORY) {
             return requested;
         }
-        if self.runtime.snapshot().keys.is_empty() && self.secrets_status() != "ready" {
-            return SECTION_KEYS.to_owned();
+        let snapshot = self.runtime.snapshot();
+        if snapshot.keys.is_empty() && snapshot.connections.is_empty() {
+            return SECTION_PROVIDERS.to_owned();
         }
         SECTION_LAST.to_owned()
     }
@@ -660,12 +763,17 @@ impl PreferencesState {
         // still has to ask about it.
         let reading = self.key_reading(draft, &snapshot);
         let hotkey_error = self.hotkey_error.lock().clone();
+        let language = snapshot.settings.language;
         SettingsView {
             draft_id: draft.id,
             revision: draft.revision,
             runtime_revision: snapshot.revision,
             settings: snapshot.settings.clone(),
-            dirty: reading.changed,
+            provider: snapshot.settings.provider.clone(),
+            providers: ProvidersView { gemini_available: !snapshot.keys.is_empty(), connections: Arc::clone(&snapshot.connections) },
+            connection_languages: crate::dictation_language::connection_language_options(language),
+            default_cleanup_instruction: i18n::render(language, &UiMessage::new(MessageId::ConnectionDefaultCleanupInstruction)),
+            dirty: reading.changed || draft.connections_dirty,
             key_count: reading.count,
             keys_changed: reading.changed,
             key_error: reading.error,
@@ -781,6 +889,9 @@ fn open_blocking(app: &AppHandle) -> Result<SettingsView, SettingsUiError> {
 #[derive(Deserialize)]
 pub struct GeneralSettings {
     pub mode: String,
+    /// Older callers may omit this field without changing the saved selection.
+    #[serde(default, deserialize_with = "provider_choice")]
+    pub provider: Option<String>,
     pub mute_during_recording: bool,
     /// Required retention choice; unsupported values are refused before saving.
     pub history_limit: u32,
@@ -795,6 +906,10 @@ pub struct GeneralSettings {
     /// The dictation-language hints the page shows, in its order; `[]` is
     /// Auto-detect. Required like the other general values.
     pub dictation_languages: Vec<String>,
+}
+
+fn provider_choice<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 /// Reads the general form's `input_device`: `null` is the system default
@@ -934,6 +1049,7 @@ fn update_general_blocking(
     let planned = Settings {
         hotkey: snapshot.settings.hotkey.clone(),
         mode: request.mode,
+        provider: request.provider.unwrap_or_else(|| snapshot.settings.provider.clone()),
         mute_during_recording: request.mute_during_recording,
         history_limit,
         input_device,
@@ -1061,16 +1177,7 @@ fn update_hotkey_blocking(
     let _session = inner.session.lock();
     ensure_running(&state)?;
     let snapshot = inner.runtime.snapshot();
-    let planned = Settings {
-        hotkey,
-        mode: snapshot.settings.mode.clone(),
-        mute_during_recording: snapshot.settings.mute_during_recording,
-        history_limit: snapshot.settings.history_limit,
-        input_device: snapshot.settings.input_device.clone(),
-        language: snapshot.settings.language,
-        custom_vocabulary: Arc::clone(&snapshot.settings.custom_vocabulary),
-        dictation_languages: Arc::clone(&snapshot.settings.dictation_languages),
-    };
+    let planned = Settings { hotkey, ..snapshot.settings.clone() };
     let mut slot = state.draft.lock();
     let draft = slot.as_mut().ok_or_else(SettingsUiError::stale_draft)?;
     if draft.id != draft_id || draft.revision != revision {
@@ -1299,8 +1406,8 @@ fn reveal_keys_blocking(app: &AppHandle, draft_id: u64) -> Result<String, Settin
     let keys: Vec<Arc<SecretKey>> = if state.secrets_reconciliation_owed() {
         state.runtime.snapshot().keys.keys().to_vec()
     } else {
-        match secrets::load_secret_keys(&state.secrets_path) {
-            Ok(ring) => ring.keys().to_vec(),
+        match secrets::load_secret_store(&state.secrets_path) {
+            Ok(store) => store.keys.keys().to_vec(),
             Err(error) if error.is_missing() => Vec::new(),
             Err(_) => {
                 return Err(SettingsUiError::new(
@@ -1392,10 +1499,10 @@ fn close_blocking(
         if draft.id != draft_id {
             return Err(SettingsUiError::stale_draft());
         }
-        if state.keys_need_decision(draft) && !discard {
+        if state.providers_need_decision(draft) && !discard {
             return Err(SettingsUiError::new(
                 "UNSAVED_CHANGES",
-                UiMessage::new(MessageId::UnsavedKeys),
+                UiMessage::new(MessageId::ConnectionUnsavedProviders),
             ));
         }
         slot.take();
@@ -1471,12 +1578,12 @@ fn quit_guarded(app: &AppHandle, acknowledged: bool) -> Result<(), SettingsUiErr
     {
         let inner = crate::inner(app);
         let _session = inner.session.lock();
-        let unsaved_keys = {
+        let unsaved_providers = {
             let slot = state.draft.lock();
             slot.as_ref()
-                .is_some_and(|draft| state.keys_need_decision(draft))
+                .is_some_and(|draft| state.providers_need_decision(draft))
         };
-        if unsaved_keys {
+        if unsaved_providers {
             state.closing.store(false, Ordering::SeqCst);
             // The window is asked back before the refusal is answered: a quit
             // that comes from outside the window must not leave its answer with
@@ -1484,7 +1591,7 @@ fn quit_guarded(app: &AppHandle, acknowledged: bool) -> Result<(), SettingsUiErr
             crate::request_settings(app, "last");
             return Err(SettingsUiError::new(
                 "UNSAVED_CHANGES",
-                UiMessage::new(MessageId::UnsavedKeysApplyOrDiscard),
+                UiMessage::new(MessageId::ConnectionUnsavedProviders),
             ));
         }
         if state.partial_persistence() && !acknowledged {
@@ -1775,6 +1882,422 @@ fn apply_keys_blocking(
     )
 }
 
+fn card_error(error: CardError) -> SettingsUiError {
+    SettingsUiError::field("INVALID_CONNECTION", UiMessage::new(error.message), error.field)
+}
+
+fn find_connection<'a>(snapshot: &'a RuntimeSnapshot, id: &str) -> Result<&'a Arc<Connection>, SettingsUiError> {
+    if !secrets::valid_connection_id(id) {
+        return Err(card_error(CardError::new("id", MessageId::ConnectionIdInvalid)));
+    }
+    snapshot.connections.iter().find(|entry| entry.id == id).ok_or_else(|| {
+        SettingsUiError::new("CONNECTION_NOT_FOUND", UiMessage::new(MessageId::ConnectionNotFound))
+    })
+}
+
+fn validate_provider_choice(snapshot: &RuntimeSnapshot, provider: &str) -> Result<(), SettingsUiError> {
+    if !settings::valid_provider(provider) {
+        return Err(SettingsUiError::field("INVALID_PROVIDER", UiMessage::new(MessageId::ConnectionProviderRequirement), "provider"));
+    }
+    if provider != snapshot.settings.provider && !(if provider == "gemini" {
+        !snapshot.keys.is_empty()
+    } else {
+        snapshot.connection(provider).is_some()
+    }) {
+        return Err(SettingsUiError::field("PROVIDER_UNAVAILABLE", UiMessage::new(MessageId::ConnectionProviderUnavailable), "provider"));
+    }
+    Ok(())
+}
+
+fn replace_confirmation(connection: bool) -> SettingsUiError {
+    SettingsUiError::confirm_required(UiMessage::new(if connection {
+        MessageId::ConnectionConfirmReplace
+    } else {
+        MessageId::ConfirmReplaceKeys
+    }))
+}
+
+fn preserve_key_rotation(current: &Arc<KeyRing>, keys: Vec<Arc<SecretKey>>) -> Arc<KeyRing> {
+    if secrets::list_equal(current.keys(), &keys) {
+        Arc::clone(current)
+    } else {
+        Arc::new(KeyRing::new(keys))
+    }
+}
+
+fn random_hex<const N: usize>() -> Result<String, SettingsUiError> {
+    use std::fmt::Write as _;
+    use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    let mut bytes = [0u8; N];
+    // SAFETY: this borrows an initialized output buffer for the synchronous
+    // system RNG; the system-preferred mode requires no algorithm handle.
+    // https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptgenrandom
+    unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
+        .ok().map_err(|_| SettingsUiError::new("CONNECTION_ID_FAILED", UiMessage::new(MessageId::ConnectionIdFailed)))?;
+    let mut value = String::with_capacity(2 * N);
+    for byte in bytes {
+        let _ = write!(value, "{byte:02x}");
+    }
+    Ok(value)
+}
+
+fn new_connection_id(applied: &[Arc<Connection>]) -> Result<String, SettingsUiError> {
+    loop {
+        let id = random_hex::<6>()?;
+        if !applied.iter().any(|entry| entry.id == id) {
+            return Ok(id);
+        }
+    }
+}
+
+enum ConnectionCredential {
+    New(SecretKey),
+    Saved(Arc<Connection>),
+}
+
+impl ConnectionCredential {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::New(key) => key.as_str(),
+            Self::Saved(connection) => connection.key.as_str(),
+        }
+    }
+
+    fn into_key(self) -> SecretKey {
+        match self {
+            Self::New(key) => key,
+            Self::Saved(connection) => SecretKey::new(connection.key.as_str().to_owned()),
+        }
+    }
+}
+
+/// The same origin check guards every use of a saved connection key. A bare
+/// confirmation without a matching challenge does not approve any new origin.
+fn connection_credential(
+    draft: &mut SettingsDraft,
+    saved: Option<&Arc<Connection>>,
+    key: Option<Zeroizing<String>>,
+    origin: Origin,
+    confirm: bool,
+) -> Result<ConnectionCredential, SettingsUiError> {
+    if let Some(key) = key {
+        secrets::validate_connection_key(&key).map_err(card_error)?;
+        return Ok(ConnectionCredential::New(SecretKey::from_zeroizing(key)));
+    }
+    let saved = saved.ok_or_else(|| card_error(CardError::new("key", MessageId::ConnectionKeyInvalid)))?;
+    if saved.transcription_url.origin() != origin {
+        let host = origin.to_string();
+        let entry = draft.origin_confirmations.entry((saved.id.clone(), origin));
+        use std::collections::hash_map::Entry;
+        match entry {
+            Entry::Occupied(mut permission) if confirm || *permission.get() => {
+                permission.insert(true);
+            }
+            Entry::Occupied(_) => return Err(origin_confirmation(&saved.name, host)),
+            Entry::Vacant(pending) => {
+                pending.insert(false);
+                return Err(origin_confirmation(&saved.name, host));
+            }
+        }
+    }
+    Ok(ConnectionCredential::Saved(Arc::clone(saved)))
+}
+
+fn origin_confirmation(name: &str, host: String) -> SettingsUiError {
+    SettingsUiError {
+        name: Some(name.to_owned()),
+        host: Some(host.clone()),
+        ..SettingsUiError::confirm_required(UiMessage::new(MessageId::ConnectionConfirmOrigin)
+            .with_arg("name", name.into())
+            .with_arg("host", host.into()))
+    }
+}
+
+#[derive(Serialize)]
+pub struct ConnectionApplied {
+    id: String,
+    view: SettingsView,
+}
+
+#[derive(Serialize)]
+pub struct ConnectionDeleted {
+    view: SettingsView,
+}
+
+#[tauri::command]
+pub async fn settings_apply_connection(
+    window: WebviewWindow,
+    app: AppHandle,
+    id: Option<String>,
+    card: ConnectionCard,
+    key: Option<String>,
+    confirm: bool,
+    replace_token: Option<String>,
+) -> Result<ConnectionApplied, SettingsUiError> {
+    let key = key.map(Zeroizing::new);
+    check_window(&window)?;
+    let handle = app.clone();
+    let (id, result) = run_blocking(move || {
+        let state = app.state::<PreferencesState>();
+        let inner = crate::inner(&app);
+        let _session = inner.session.lock();
+        let mut slot = state.draft.lock();
+        ensure_running(&state)?;
+        let draft = slot.as_mut().ok_or_else(SettingsUiError::stale_draft)?;
+        let snapshot = inner.runtime.snapshot();
+        let challenge = draft.vault_replacement.take();
+        let existing = id.is_some();
+        let (connection, connections) = plan_connection_apply(&snapshot, draft, id, card, key, confirm)?;
+        let attempt = ConnectionApply {
+            existing,
+            connection: &connection,
+            token: replace_token.as_deref(),
+            challenge: challenge.as_ref(),
+        };
+        let result = apply_locked(
+            &app, &state, draft, snapshot.settings.clone(),
+            ApplyScope::Connections(&connections, Some(attempt)), false,
+        )?;
+        Ok((connection.id.clone(), result))
+    }).await?;
+    let result = crate::finish_ui_apply(&handle, result).await;
+    Ok(ConnectionApplied { id, view: result.view })
+}
+
+fn plan_connection_apply(
+    snapshot: &RuntimeSnapshot,
+    draft: &mut SettingsDraft,
+    id: Option<String>,
+    card: ConnectionCard,
+    key: Option<Zeroizing<String>>,
+    confirm: bool,
+) -> Result<(Arc<Connection>, Arc<[Arc<Connection>]>), SettingsUiError> {
+    let saved = id.as_deref().map(|id| find_connection(snapshot, id)).transpose()?;
+    let endpoints = card.endpoints().map_err(card_error)?;
+    let credential = connection_credential(draft, saved, key, endpoints.transcription.origin(), confirm)?;
+    let mut connection = card.validate(id.unwrap_or_default(), credential.into_key(), endpoints, &snapshot.connections)
+        .map_err(card_error)?;
+    if connection.id.is_empty() {
+        connection.id = new_connection_id(&snapshot.connections)?;
+    }
+    let mut connections = snapshot.connections.to_vec();
+    let connection = Arc::new(connection);
+    if let Some(entry) = connections.iter_mut().find(|entry| entry.id == connection.id) {
+        *entry = Arc::clone(&connection);
+    } else {
+        connections.push(Arc::clone(&connection));
+    }
+    Ok((connection, connections.into()))
+}
+
+fn plan_connection_deletion(snapshot: &RuntimeSnapshot, id: &str) -> Result<(Settings, Arc<[Arc<Connection>]>), SettingsUiError> {
+    find_connection(snapshot, id)?;
+    let connections = snapshot.connections.iter().filter(|entry| entry.id != id).cloned().collect();
+    let mut planned = snapshot.settings.clone();
+    if planned.provider.strip_prefix("conn:") == Some(id) {
+        planned.provider = "gemini".to_owned();
+    }
+    Ok((planned, connections))
+}
+
+#[tauri::command]
+pub async fn settings_delete_connection(
+    window: WebviewWindow,
+    app: AppHandle,
+    id: String,
+) -> Result<ConnectionDeleted, SettingsUiError> {
+    check_window(&window)?;
+    let handle = app.clone();
+    let result = run_blocking(move || {
+        let state = app.state::<PreferencesState>();
+        let inner = crate::inner(&app);
+        let _session = inner.session.lock();
+        let mut slot = state.draft.lock();
+        ensure_running(&state)?;
+        let draft = slot.as_mut().ok_or_else(SettingsUiError::stale_draft)?;
+        let snapshot = inner.runtime.snapshot();
+        let (planned, connections) = plan_connection_deletion(&snapshot, &id)?;
+        let result = apply_locked(&app, &state, draft, planned, ApplyScope::Connections(&connections, None), false)?;
+        draft.origin_confirmations.retain(|(approved_id, _), _| approved_id != &id);
+        Ok(result)
+    }).await?;
+    Ok(ConnectionDeleted { view: crate::finish_ui_apply(&handle, result).await.view })
+}
+
+struct ModelsRequest {
+    endpoint: openai::Endpoint,
+    credential: ConnectionCredential,
+    snapshot: Arc<RuntimeSnapshot>,
+}
+
+impl ModelsRequest {
+    async fn fetch(
+        self,
+        connections: &crate::backend::OpenAiRuntime,
+    ) -> Result<Result<Vec<String>, TransportError>, SettingsUiError> {
+        // Discovery shares admission with recognition but does not serialize
+        // on the origin lock: it can run alongside transcription on this host.
+        let _permit = connections.try_admit().map_err(|error| SettingsUiError::new(error.code, error.ui))?;
+        let key = self.credential.as_str();
+        let mut models = match openai::list_models(&connections.client, &self.endpoint, key).await {
+            Ok(models) => models,
+            Err(error) => return Ok(Err(error)),
+        };
+        let stored_keys = crate::backend::snapshot_keys(&self.snapshot);
+        // A server can echo an Authorization value as an ID. Never offer
+        // that string in the renderer's free-input model combobox.
+        models.retain(|model| !model.contains(key) && !stored_keys.clone().any(|key| model.contains(key)));
+        Ok(Ok(models))
+    }
+}
+
+/// Resolves the ephemeral draft with the exact same key/origin boundary as
+/// apply. No draft lock is held while a model request is in flight.
+fn prepare_models(
+    state: &PreferencesState,
+    id: Option<&str>,
+    card: &ConnectionCard,
+    key: Option<Zeroizing<String>>,
+    confirm: bool,
+) -> Result<ModelsRequest, SettingsUiError> {
+    let mut slot = state.draft.lock();
+    ensure_running(state)?;
+    let draft = slot.as_mut().ok_or_else(SettingsUiError::stale_draft)?;
+    let snapshot = state.runtime.snapshot();
+    let saved = id.map(|id| find_connection(&snapshot, id)).transpose()?;
+    let endpoints = card.endpoints().map_err(card_error)?;
+    let models = endpoints.models.ok_or_else(|| card_error(CardError::new("models_url", MessageId::ConnectionUrlInvalid)))?;
+    let credential = connection_credential(draft, saved, key, endpoints.transcription.origin(), confirm)?;
+    Ok(ModelsRequest { endpoint: models, credential, snapshot })
+}
+
+#[derive(Serialize)]
+pub struct ConnectionCheck {
+    status: &'static str,
+    missing: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    category: Option<UiMessage>,
+}
+
+#[tauri::command]
+pub async fn settings_check_connection(
+    window: WebviewWindow,
+    app: AppHandle,
+    id: Option<String>,
+    card: ConnectionCard,
+    key: Option<String>,
+    confirm: bool,
+) -> Result<ConnectionCheck, SettingsUiError> {
+    let key = key.map(Zeroizing::new);
+    check_window(&window)?;
+    let (card, models) = models_for_draft(&app, id, card, key, confirm).await?;
+    let mut missing = Vec::new();
+    let mut category = None;
+    let status = match models {
+        Ok(models) => {
+            if !models.contains(&card.model) {
+                missing.push(card.model);
+            }
+            if card.cleanup.enabled && !models.contains(&card.cleanup.model) && !missing.contains(&card.cleanup.model) {
+                missing.push(card.cleanup.model);
+            }
+            if missing.is_empty() { "ok" } else { "model_missing" }
+        }
+        Err(TransportError::Key) => "denied",
+        Err(TransportError::Access) => "forbidden",
+        Err(error) => {
+            category = Some(crate::backend::upstream_error(error, "OpenAI", false).ui);
+            "failed"
+        }
+    };
+    Ok(ConnectionCheck { status, missing, category })
+}
+
+#[derive(Serialize)]
+pub struct ConnectionModels {
+    models: Vec<String>,
+}
+
+#[tauri::command]
+pub async fn settings_list_connection_models(
+    window: WebviewWindow,
+    app: AppHandle,
+    id: Option<String>,
+    card: ConnectionCard,
+    key: Option<String>,
+    confirm: bool,
+) -> Result<ConnectionModels, SettingsUiError> {
+    let key = key.map(Zeroizing::new);
+    check_window(&window)?;
+    let (_, models) = models_for_draft(&app, id, card, key, confirm).await?;
+    let models = models.map_err(|_| {
+        SettingsUiError::new("MODELS_UNAVAILABLE", UiMessage::new(MessageId::ConnectionModelsUnavailable))
+    })?;
+    Ok(ConnectionModels { models })
+}
+
+async fn models_for_draft(
+    app: &AppHandle,
+    id: Option<String>,
+    card: ConnectionCard,
+    key: Option<Zeroizing<String>>,
+    confirm: bool,
+) -> Result<(ConnectionCard, Result<Vec<String>, TransportError>), SettingsUiError> {
+    let handle = app.clone();
+    let (card, request) = run_blocking(move || {
+        let state = handle.state::<PreferencesState>();
+        let request = prepare_models(&state, id.as_deref(), &card, key, confirm)?;
+        Ok((card, request))
+    }).await?;
+    let connections = app.state::<crate::backend::OpenAiRuntime>();
+    let models = request.fetch(&connections).await?;
+    Ok((card, models))
+}
+
+pub struct RevealedConnectionKey(Arc<Connection>);
+
+impl Serialize for RevealedConnectionKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry("key", self.0.key.as_str())?;
+        map.end()
+    }
+}
+
+#[tauri::command]
+pub async fn settings_reveal_connection_key(
+    window: WebviewWindow,
+    app: AppHandle,
+    id: String,
+) -> Result<RevealedConnectionKey, SettingsUiError> {
+    check_window(&window)?;
+    run_blocking(move || {
+        let state = app.state::<PreferencesState>();
+        let slot = state.draft.lock();
+        ensure_running(&state)?;
+        slot.as_ref().ok_or_else(SettingsUiError::stale_draft)?;
+        let snapshot = state.runtime.snapshot();
+        Ok(RevealedConnectionKey(Arc::clone(find_connection(&snapshot, &id)?)))
+    }).await
+}
+
+#[tauri::command]
+pub async fn settings_set_connections_dirty(
+    window: WebviewWindow,
+    app: AppHandle,
+    dirty: bool,
+) -> Result<(), SettingsUiError> {
+    check_window(&window)?;
+    run_blocking(move || {
+        let state = app.state::<PreferencesState>();
+        let mut slot = state.draft.lock();
+        ensure_running(&state)?;
+        slot.as_mut().ok_or_else(SettingsUiError::stale_draft)?.connections_dirty = dirty;
+        Ok(())
+    }).await
+}
+
 /// The configuration one scope is about to apply: each scope owns its slice and
 /// takes every other value from the running revision, never from a page that
 /// may have gone stale. The chord is validated here as well, because a chord
@@ -1785,23 +2308,28 @@ fn apply_keys_blocking(
 /// carries it from the page, while a chord or key change keeps the one that is
 /// running, so no other form can silently undo the microphone the user chose.
 fn planned_for_scope(
-    scope: ApplyScope,
+    scope: ApplyScope<'_>,
     planned: Settings,
     snapshot: &Settings,
     config_path: &Path,
 ) -> Result<Settings, SettingsUiError> {
     Ok(match scope {
-        ApplyScope::General => Settings {
-            hotkey: snapshot.hotkey.clone(),
-            mode: planned.mode,
-            mute_during_recording: planned.mute_during_recording,
-            history_limit: planned.history_limit,
-            input_device: planned.input_device,
-            language: planned.language,
-            custom_vocabulary: Arc::clone(&snapshot.custom_vocabulary),
-            dictation_languages: planned.dictation_languages,
+        ApplyScope::General => {
+            let switching_provider = planned.provider != snapshot.provider;
+            Settings {
+                hotkey: snapshot.hotkey.clone(),
+                mode: if switching_provider { snapshot.mode.clone() } else { planned.mode },
+                provider: planned.provider,
+                mute_during_recording: planned.mute_during_recording,
+                history_limit: planned.history_limit,
+                input_device: planned.input_device,
+                language: planned.language,
+                custom_vocabulary: Arc::clone(&snapshot.custom_vocabulary),
+                dictation_languages: if switching_provider { Arc::clone(&snapshot.dictation_languages) } else { planned.dictation_languages },
+            }
         },
         ApplyScope::Keys => snapshot.clone(),
+        ApplyScope::Connections(..) => Settings { provider: planned.provider, ..snapshot.clone() },
         ApplyScope::Vocabulary => Settings {
             custom_vocabulary: planned.custom_vocabulary,
             ..snapshot.clone()
@@ -1814,13 +2342,7 @@ fn planned_for_scope(
                     "hotkey",
                 )
             })?,
-            mode: snapshot.mode.clone(),
-            mute_during_recording: snapshot.mute_during_recording,
-            history_limit: snapshot.history_limit,
-            input_device: snapshot.input_device.clone(),
-            language: snapshot.language,
-            custom_vocabulary: Arc::clone(&snapshot.custom_vocabulary),
-            dictation_languages: Arc::clone(&snapshot.dictation_languages),
+            ..snapshot.clone()
         },
     })
 }
@@ -1839,7 +2361,7 @@ fn apply_locked(
     state: &PreferencesState,
     draft: &mut SettingsDraft,
     planned: Settings,
-    scope: ApplyScope,
+    scope: ApplyScope<'_>,
     confirmed_replace: bool,
 ) -> Result<SaveResult, SettingsUiError> {
     ensure_running(state)?;
@@ -1851,6 +2373,9 @@ fn apply_locked(
     // destructive step needs. Each scope owns one slice and takes the rest from
     // the running revision, never from a page that may have gone stale.
     let planned = planned_for_scope(scope, planned, &snapshot.settings, &state.config_path)?;
+    if matches!(scope, ApplyScope::General) {
+        validate_provider_choice(&snapshot, &planned.provider)?;
+    }
     if !MODES.contains(&planned.mode.as_str()) {
         return Err(SettingsUiError::field(
             "INVALID_MODE",
@@ -1865,7 +2390,7 @@ fn apply_locked(
     // hotkey change is allowed to repair even for the same key. A mode or key
     // change never touches the chord, so it never takes this path.
     let registration_needed =
-        scope == ApplyScope::Hotkey && !crate::settings_hotkey_is_current(app, &planned.hotkey);
+        matches!(scope, ApplyScope::Hotkey) && !crate::settings_hotkey_is_current(app, &planned.hotkey);
     // A chord change is refused whole while a dictation is running: nothing is
     // half-applied and the take keeps the configuration it started with. Every
     // other scope - a mode, a key list, a close - is served during a take.
@@ -1887,94 +2412,13 @@ fn apply_locked(
             None => (None, false),
         }
     };
-    // The page's typed list, in the shape the container holds. Only the key
-    // scope ever looks at it: a mode or chord change must not be able to apply
-    // or reject a list the page happened to leave in the draft.
-    let typed_keys: Option<Vec<Arc<SecretKey>>> = if scope == ApplyScope::Keys {
-        match draft.raw_keys.as_deref() {
-            Some(raw) => Some(
-                secrets::normalize_key_text(raw)
-                    .map_err(|error| {
-                        SettingsUiError::line(
-                            "KEY_LIST_INVALID",
-                            error.ui(),
-                            error.line() as u64,
-                        )
-                    })?
-                    .keys()
-                    .to_vec(),
-            ),
-            None => None,
-        }
-    } else {
-        None
-    };
+    let plan = plan_container(&snapshot, draft, scope, state.secrets_unreadable(),
+        &previous_vault, reconcile_secrets, confirmed_replace)?;
 
-    let plan = match scope {
-        ApplyScope::Keys => match typed_keys {
-            Some(typed) => {
-                if state.secrets_status() == "unavailable" {
-                    // The container cannot be read, and the running ring is
-                    // empty only because of that. Comparing the typed list with
-                    // it would call a clear "nothing to do" and leave an
-                    // unknown list in place, so any list - including an empty
-                    // one - is an explicit replacement here, and it needs its
-                    // own confirmation.
-                    if !confirmed_replace {
-                        return Err(SettingsUiError::confirm_required(UiMessage::new(
-                            MessageId::ConfirmReplaceKeys,
-                        )));
-                    }
-                    KeyPlan::Replace(typed)
-                } else if secrets::list_equal(&typed, snapshot.keys.keys()) {
-                    if reconcile_secrets {
-                        repair_plan(&previous_vault, typed)
-                    } else {
-                        KeyPlan::Keep
-                    }
-                } else if typed.is_empty() && !(draft.clear_confirmed || confirmed_replace) {
-                    return Err(SettingsUiError::confirm_required(UiMessage::new(
-                        MessageId::ConfirmClearKeys,
-                    )));
-                } else {
-                    KeyPlan::Replace(typed)
-                }
-            }
-            None => {
-                if reconcile_secrets {
-                    repair_plan(&previous_vault, snapshot.keys.keys().to_vec())
-                } else {
-                    KeyPlan::Keep
-                }
-            }
-        },
-        // A mode, chord or vocabulary applies the running ring, or the write a
-        // previous failure owed the disk. The typed list is not a desired state
-        // here.
-        ApplyScope::General | ApplyScope::Hotkey | ApplyScope::Vocabulary => {
-            if reconcile_secrets {
-                repair_plan(&previous_vault, snapshot.keys.keys().to_vec())
-            } else {
-                KeyPlan::Keep
-            }
-        }
-    };
-    let desired_keys: Vec<Arc<SecretKey>> = match &plan {
-        KeyPlan::Replace(keys) => keys.clone(),
-        KeyPlan::Keep | KeyPlan::RestoreOpaque(_) | KeyPlan::RestoreAbsent => {
-            snapshot.keys.keys().to_vec()
-        }
-    };
-
-    // Nothing to write, register or reconcile: the running configuration is
-    // already what was asked for. An explicit apply of the list that is already
-    // saved still consumes the draft and moves the revision, so a check that was
-    // already answered cannot describe the draft it came from; a resend of the
-    // chord that is already running - or of its equivalent spelling - is not a
-    // change and moves nothing. No byte is rewritten and the ring keeps its
-    // cursor either way.
+    // No disk write, registration or reconciliation is needed for an ordinary
+    // setting that already matches the running configuration.
     let same_config = planned == snapshot.settings
-        || (scope == ApplyScope::Hotkey
+        || (matches!(scope, ApplyScope::Hotkey)
             && !registration_needed
             && planned.mode == snapshot.settings.mode
             && planned.mute_during_recording == snapshot.settings.mute_during_recording);
@@ -1983,12 +2427,6 @@ fn apply_locked(
         && same_config
         && !registration_needed
     {
-        let consumed_keys = scope == ApplyScope::Keys && draft.raw_keys.is_some();
-        if consumed_keys {
-            draft.raw_keys = None;
-            draft.clear_confirmed = false;
-            draft.revision += 1;
-        }
         let view = state.view(app, draft, SECTION_LAST.to_owned());
         return Ok(SaveResult {
             view,
@@ -2016,23 +2454,18 @@ fn apply_locked(
                 UiMessage::new(MessageId::SaveDocumentUnmanaged),
             )
         })?;
-    let new_container = match &plan {
-        KeyPlan::Replace(keys) => Some(Some(secrets::encode_secret_keys(keys).map_err(|_| {
-            SettingsUiError::new(
-                "SAVE_FAILED",
-                UiMessage::new(MessageId::SaveEncryptFailed),
-            )
-        })?)),
-        KeyPlan::RestoreOpaque(bytes) => Some(Some(bytes.clone())),
-        // The reconciliation owes the disk the absence of a container, which is
-        // not the same thing as leaving the file alone.
-        KeyPlan::RestoreAbsent => Some(None),
-        KeyPlan::Keep => None,
-    };
+    let mut secrets_unreadable = state.secrets_unreadable();
     let before_container = if plan.writes_container() {
         match secrets::read_secret_container(&state.secrets_path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.is_missing() => None,
+            Ok(bytes) => Some(guard_vault_write(
+                &state.secrets_path, bytes, draft, scope, &mut secrets_unreadable,
+                reconcile_secrets, confirmed_replace,
+            )?),
+            Err(error) if error.is_missing() => {
+                reject_unused_replacement_token(scope)?;
+                secrets_unreadable = false;
+                None
+            }
             Err(_) => {
                 return Err(SettingsUiError::new(
                     "SAVE_FAILED",
@@ -2043,6 +2476,7 @@ fn apply_locked(
     } else {
         None
     };
+    let new_container = plan.encode()?;
     let undo = PersistUndo {
         settings_before: before_settings.into_bytes(),
         vault_before: before_container,
@@ -2057,7 +2491,7 @@ fn apply_locked(
     // launcher exactly as it is, including one that could not start.
     let mut candidate = match scope {
         ApplyScope::Hotkey => crate::prepare_settings_hotkey(app, &planned.hotkey)?,
-        ApplyScope::General | ApplyScope::Keys | ApplyScope::Vocabulary => None,
+        _ => None,
     };
 
     // The file transaction itself: container first, then the document, both
@@ -2071,26 +2505,32 @@ fn apply_locked(
         config_path: &state.config_path,
         secrets_path: &state.secrets_path,
         previous_vault: previous_vault.as_ref(),
-        secrets_unreadable: state.secrets_status() == "unavailable",
+        secrets_unreadable,
     };
     let outcome = match transact_files(&context, &writes, &plan, &planned, undo) {
         Ok(outcome) => outcome,
         Err(failure) => return Err(abandon_save(app, &state, failure, candidate.take())),
     };
-    let container_readable = outcome.container_verified;
-
-    // One publish, after both files are known good. An identical list keeps the
-    // ring the dictations in flight are already using, cursor and all.
-    let keys: Arc<KeyRing> =
-        if container_readable && !secrets::list_equal(&desired_keys, snapshot.keys.keys()) {
-            Arc::new(KeyRing::new(desired_keys))
-        } else {
-            Arc::clone(&snapshot.keys)
-        };
+    let store_state = if outcome.container_verified {
+        Some(SecretsState::Ready)
+    } else {
+        match &plan {
+            KeyPlan::RestoreOpaque(_) => Some(SecretsState::Unavailable),
+            KeyPlan::RestoreAbsent => Some(SecretsState::Missing),
+            _ => None,
+        }
+    };
+    // One publish, after both files are known good. The same Gemini key list
+    // holds on to the old Arc and the cursor any pinned take is still using.
+    let (keys, connections) = match plan {
+        KeyPlan::Replace(keys, connections) => (preserve_key_rotation(&snapshot.keys, keys), connections),
+        _ => (Arc::clone(&snapshot.keys), Arc::clone(&snapshot.connections)),
+    };
     let revision = snapshot.revision + 1;
     inner.runtime.publish(Arc::new(RuntimeSnapshot {
-        settings: planned.clone(),
+        settings: planned,
         keys,
+        connections,
         revision,
     }));
 
@@ -2098,15 +2538,12 @@ fn apply_locked(
     let mut warning = crate::commit_settings_hotkey(app, candidate.take());
 
     // The store's state is now a fact about the file that was just verified.
-    match &plan {
-        KeyPlan::Replace(_) => *state.secrets.lock() = SecretsState::Ready,
-        KeyPlan::RestoreOpaque(_) => *state.secrets.lock() = SecretsState::Unavailable,
-        KeyPlan::RestoreAbsent => *state.secrets.lock() = SecretsState::Missing,
-        KeyPlan::Keep => {}
+    if let Some(store_state) = store_state {
+        *state.secrets.lock() = store_state;
     }
     // Only the key scope consumes the page's draft; a mode or chord change
     // leaves whatever the page typed exactly where it was.
-    if scope == ApplyScope::Keys {
+    if matches!(scope, ApplyScope::Keys) {
         draft.raw_keys = None;
         draft.clear_confirmed = false;
     }
@@ -2149,14 +2586,114 @@ fn apply_locked(
     })
 }
 
+/// Check the exact bytes that the transaction will keep as its before-image.
+/// A connection's origin acknowledgement never flows into this decision.
+fn guard_vault_write(
+    path: &Path,
+    before: Vec<u8>,
+    draft: &mut SettingsDraft,
+    scope: ApplyScope<'_>,
+    unreadable: &mut bool,
+    reconcile: bool,
+    gemini_confirmed: bool,
+) -> Result<Vec<u8>, SettingsUiError> {
+    if let ApplyScope::Connections(_, attempt) = scope {
+        if secrets::decode_container(path, &before).is_ok() {
+            reject_unused_replacement_token(scope)?;
+            *unreadable = false;
+            return Ok(before);
+        }
+        *unreadable = true;
+        let attempt = attempt.ok_or_else(|| SettingsUiError::new(
+            "SECRETS_UNAVAILABLE", UiMessage::new(MessageId::SecretsUnavailable),
+        ))?;
+        let accepted = attempt.challenge.is_some_and(|challenge| {
+            attempt.token == Some(challenge.token.as_str())
+                && challenge.revision == draft.revision
+                && challenge.existing == attempt.existing
+                && (!attempt.existing || challenge.connection.id == attempt.connection.id)
+                && challenge.connection.card() == attempt.connection.card()
+                && challenge.connection.key.as_str() == attempt.connection.key.as_str()
+                && challenge.before == before
+        });
+        if accepted {
+            return Ok(before);
+        }
+        let token = random_hex::<16>()?;
+        draft.vault_replacement = Some(VaultReplacement {
+            token: token.clone(), revision: draft.revision, existing: attempt.existing,
+            connection: Arc::clone(attempt.connection), before,
+        });
+        return Err(SettingsUiError { confirmation_token: Some(token), ..replace_confirmation(true) });
+    }
+    if !reconcile && !*unreadable {
+        *unreadable = secrets::decode_container(path, &before).is_err();
+        if *unreadable && !gemini_confirmed {
+            return Err(replace_confirmation(false));
+        }
+    }
+    Ok(before)
+}
+
+/// A confirmed recovery is not authority to replace a different, usable
+/// vault or to recreate one that disappeared since the confirmation prompt.
+fn reject_unused_replacement_token(scope: ApplyScope<'_>) -> Result<(), SettingsUiError> {
+    if matches!(scope, ApplyScope::Connections(_, Some(attempt)) if attempt.token.is_some()) {
+        return Err(SettingsUiError::stale_draft());
+    }
+    Ok(())
+}
+
+/// Selects the complete vault for an apply; only the Gemini scope reads the key draft.
+fn plan_container(
+    snapshot: &RuntimeSnapshot,
+    draft: &SettingsDraft,
+    scope: ApplyScope<'_>,
+    unreadable: bool,
+    previous_vault: &Option<VaultBefore>,
+    reconcile: bool,
+    confirmed_replace: bool,
+) -> Result<KeyPlan, SettingsUiError> {
+    let repair = || repair_plan(previous_vault, snapshot.keys.keys().to_vec(), Arc::clone(&snapshot.connections));
+    Ok(match scope {
+        ApplyScope::Keys => {
+            let typed_keys = draft.raw_keys.as_deref().map(|raw| {
+                secrets::normalize_key_text(raw).map_err(|error| SettingsUiError::line(
+                    "KEY_LIST_INVALID", error.ui(), error.line() as u64,
+                ))
+            }).transpose()?;
+            if unreadable {
+                if typed_keys.is_none() {
+                    return if reconcile { Ok(repair()) } else {
+                        Err(SettingsUiError::new("SECRETS_UNAVAILABLE", UiMessage::new(MessageId::SecretsUnavailable)))
+                    };
+                }
+                if !confirmed_replace {
+                    return Err(replace_confirmation(false));
+                }
+            }
+            let keys = typed_keys.as_ref().map_or_else(|| snapshot.keys.keys(), |typed| typed.keys());
+            if keys.is_empty() && !snapshot.keys.is_empty() && !(draft.clear_confirmed || confirmed_replace) {
+                return Err(SettingsUiError::confirm_required(UiMessage::new(MessageId::ConfirmClearKeys)));
+            }
+            KeyPlan::Replace(keys.to_vec(), Arc::clone(&snapshot.connections))
+        }
+        ApplyScope::Connections(connections, _) => {
+            KeyPlan::Replace(snapshot.keys.keys().to_vec(), Arc::clone(connections))
+        }
+        _ if reconcile => repair(),
+        _ => KeyPlan::Keep,
+    })
+}
+
 /// The container write a reconciliation owes the running ring: the list has to
 /// end up on disk as the ring says, but a container that could not be read may
 /// only be put back exactly as it was.
-fn repair_plan(before: &Option<VaultBefore>, ring: Vec<Arc<SecretKey>>) -> KeyPlan {
+fn repair_plan(before: &Option<VaultBefore>, ring: Vec<Arc<SecretKey>>, connections: Arc<[Arc<Connection>]>) -> KeyPlan {
     match before {
         Some(VaultBefore::Absent) => KeyPlan::RestoreAbsent,
         Some(VaultBefore::Opaque(bytes)) => KeyPlan::RestoreOpaque(bytes.clone()),
-        Some(VaultBefore::Usable) | None => KeyPlan::Replace(ring),
+        Some(VaultBefore::Usable) | None => KeyPlan::Replace(ring, connections),
     }
 }
 
@@ -2343,8 +2880,9 @@ fn transact_files(
             }
             false
         }
-        KeyPlan::Replace(keys) => match secrets::load_secret_keys(context.secrets_path) {
-            Ok(ring) if secrets::list_equal(ring.keys(), keys) => true,
+        KeyPlan::Replace(keys, connections) => match secrets::load_secret_store(context.secrets_path) {
+            Ok(store) if secrets::list_equal(store.keys.keys(), keys)
+                && secrets::connections_equal(&store.connections, connections) => true,
             _ => {
                 return Err(failed_files(
                     context,
@@ -2549,6 +3087,7 @@ mod tests {
         Settings {
             hotkey: "F2".to_owned(),
             mode: mode.to_owned(),
+            provider: "gemini".to_owned(),
             mute_during_recording: false,
             history_limit: settings::DEFAULT_HISTORY_LIMIT,
             input_device: None,
@@ -2567,7 +3106,7 @@ mod tests {
 
     /// A real container for a list of fake credentials, sealed for this user.
     fn container_of(list: &str) -> Vec<u8> {
-        secrets::encode_secret_keys(&fake_keys(list)).expect("a container")
+        secrets::encode_secret_store(&fake_keys(list), &[]).expect("a container")
     }
 
     /// The undo record a transaction gets from the bytes on disk.
@@ -2587,6 +3126,238 @@ mod tests {
             .share_mode(0)
             .open(config)
             .expect("the document to hold")
+    }
+
+    fn connection_card(base: &str) -> ConnectionCard {
+        ConnectionCard {
+            name: "Fixture".to_owned(),
+            transcription_url: format!("{base}/audio/transcriptions"),
+            models_url: Some(format!("{base}/models?private=parameter")),
+            model: "asr".to_owned(),
+            language: None,
+            prompt: String::new(),
+            max_fragment_seconds: None,
+            cleanup: secrets::CleanupCard { enabled: false, chat_url: None, model: String::new(), instruction: String::new() },
+        }
+    }
+
+    fn connection_snapshot() -> Arc<RuntimeSnapshot> {
+        let mut settings = settings_of("live");
+        let id = "aabbcc112233";
+        settings.provider = format!("conn:{id}");
+        let card = connection_card("http://127.0.0.1:7777");
+        let endpoints = card.endpoints().unwrap();
+        let connection = card.validate(id.to_owned(), SecretKey::new("FAKE_SAVED_CONNECTION_KEY".to_owned()), endpoints, &[]).unwrap();
+        Arc::new(RuntimeSnapshot {
+            settings,
+            keys: Arc::new(KeyRing::new(fake_keys("FAKE_KEY_ONE\nFAKE_KEY_TWO"))),
+            connections: Arc::from([Arc::new(connection)]),
+            revision: 1,
+        })
+    }
+
+    fn persist_plan(scratch: &Scratch, document: &Settings, plan: &KeyPlan) -> secrets::SecretStore {
+        let config = scratch.config();
+        let vault = scratch.secrets();
+        let context = FileContext { config_path: &config, secrets_path: &vault, previous_vault: None, secrets_unreadable: false };
+        let raw = fs::read_to_string(&config).unwrap();
+        let writes = FileWrites { settings: settings::patch_settings_document(&raw, document).unwrap(), container: plan.encode().unwrap() };
+        let outcome = transact_files(&context, &writes, plan, document, undo_for(&config, &vault)).unwrap();
+        assert!(outcome.container_verified);
+        secrets::load_secret_store(&vault).unwrap()
+    }
+
+    #[test]
+    fn legacy_store_read_is_non_mutating_and_gemini_apply_migrates_even_if_unchanged() {
+        let scratch = Scratch::new("v1-v2");
+        let legacy = [b"SPK1".as_slice(), &secrets::protect_bytes(br#"{"version":1,"keys":["FAKE_OLD"]}"#).unwrap()].concat();
+        fs::write(scratch.config(), document("live")).unwrap();
+        fs::write(scratch.secrets(), &legacy).unwrap();
+        let loaded = secrets::load_secret_store(&scratch.secrets()).unwrap();
+        assert_eq!(fs::read(scratch.secrets()).unwrap(), legacy);
+        assert_eq!(loaded.keys.keys()[0].as_str(), "FAKE_OLD");
+        assert!(loaded.connections.is_empty());
+
+        let snapshot = RuntimeSnapshot { settings: settings_of("live"), keys: loaded.keys, connections: loaded.connections, revision: 1 };
+        let mut draft = SettingsDraft::new(1);
+        draft.raw_keys = Some(Zeroizing::new("FAKE_OLD".to_owned()));
+        let plan = plan_container(&snapshot, &draft, ApplyScope::Keys, false, &None, false, false).unwrap();
+        persist_plan(&scratch, &snapshot.settings, &plan);
+        let bytes = fs::read(scratch.secrets()).unwrap();
+        let decoded = secrets::unprotect_bytes(&bytes[4..]).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(json, serde_json::json!({"version":2,"gemini_keys":["FAKE_OLD"],"connections":[]}));
+    }
+
+    #[test]
+    fn both_provider_applies_keep_the_other_role_and_selected_deletion_is_atomic() {
+        let scratch = Scratch::new("full-vault");
+        fs::write(scratch.config(), document("live")).unwrap();
+        let snapshot = connection_snapshot();
+        let mut draft = SettingsDraft::new(1);
+        draft.raw_keys = Some(Zeroizing::new("FAKE_THREE\nFAKE_FOUR".to_owned()));
+        let plan = plan_container(&snapshot, &draft, ApplyScope::Keys, false, &None, false, false).unwrap();
+        let store = persist_plan(&scratch, &snapshot.settings, &plan);
+        assert_eq!(store.keys.keys()[0].as_str(), "FAKE_THREE");
+        assert!(secrets::connections_equal(&store.connections, &snapshot.connections));
+        let snapshot = RuntimeSnapshot {
+            settings: snapshot.settings.clone(), keys: store.keys, connections: store.connections, revision: 2,
+        };
+        draft.raw_keys = Some(Zeroizing::new("FAKE_NOT_APPLIED".to_owned()));
+        let mut renamed = connection_card("http://127.0.0.1:7777");
+        renamed.name = "Renamed".to_owned();
+        let id = snapshot.connections[0].id.clone();
+        let (_, updated) = plan_connection_apply(&snapshot, &mut draft, Some(id.clone()), renamed, None, false).unwrap();
+        let plan = plan_container(&snapshot, &draft, ApplyScope::Connections(&updated, None), false, &None, false, false).unwrap();
+        let store = persist_plan(&scratch, &snapshot.settings, &plan);
+        assert_eq!(store.connections[0].id, id);
+        assert_eq!(store.connections[0].name, "Renamed");
+        assert!(secrets::list_equal(store.keys.keys(), snapshot.keys.keys()));
+        assert_eq!(snapshot.keys.next_key().unwrap().as_str(), "FAKE_THREE");
+        let KeyPlan::Replace(keys, _) = plan else { panic!("container was not written") };
+        let same_ring = preserve_key_rotation(&snapshot.keys, keys);
+        assert!(Arc::ptr_eq(&same_ring, &snapshot.keys));
+        assert_eq!(same_ring.next_key().unwrap().as_str(), "FAKE_FOUR");
+
+        let (planned, remaining) = plan_connection_deletion(&snapshot, &id).unwrap();
+        let plan = plan_container(&snapshot, &draft, ApplyScope::Connections(&remaining, None), false, &None, false, false).unwrap();
+        let store = persist_plan(&scratch, &planned, &plan);
+        assert!(store.connections.is_empty());
+        assert!(secrets::list_equal(store.keys.keys(), snapshot.keys.keys()));
+        assert_eq!(settings::load_settings(&scratch.config()).unwrap().provider, "gemini");
+        assert_eq!(snapshot.connection(&snapshot.settings.provider).unwrap().name, "Fixture");
+    }
+
+    #[test]
+    fn damaged_vault_requires_explicit_replacement_confirmation() {
+        let scratch = Scratch::new("damaged-vault");
+        let bytes = b"SPK1-invalid";
+        fs::write(scratch.secrets(), bytes).unwrap();
+        assert!(secrets::load_secret_store(&scratch.secrets()).is_err());
+        let snapshot = connection_snapshot();
+        let mut draft = SettingsDraft::new(1);
+        draft.raw_keys = Some(Zeroizing::new("FAKE_REPLACEMENT".to_owned()));
+        let error = plan_container(&snapshot, &draft, ApplyScope::Keys, true, &None, false, false).err().unwrap();
+        assert_eq!(error.code, "CONFIRM_REQUIRED");
+        assert_eq!(fs::read(scratch.secrets()).unwrap(), bytes);
+    }
+
+    #[test]
+    fn origin_consent_cannot_reuse_a_declined_vault_replacement() {
+        let scratch = Scratch::new("separate-confirmations");
+        fs::write(scratch.config(), document("live")).unwrap();
+        let first = b"SPK1-corrupt-before-question";
+        let second = b"SPK1-changed-before-answer";
+        fs::write(scratch.secrets(), first).unwrap();
+        let snapshot = connection_snapshot();
+        let id = snapshot.connections[0].id.clone();
+        let mut draft = SettingsDraft::new(1);
+        let attempt = |draft: &mut SettingsDraft, origin: &str, confirm, token: Option<&str>| {
+            let challenge = draft.vault_replacement.take();
+            let (connection, connections) = plan_connection_apply(
+                &snapshot, draft, Some(id.clone()), connection_card(origin), None, confirm,
+            )?;
+            let scope = ApplyScope::Connections(&connections, Some(ConnectionApply {
+                existing: true, connection: &connection, token, challenge: challenge.as_ref(),
+            }));
+            let path = scratch.secrets();
+            guard_vault_write(&path, fs::read(&path).unwrap(), draft, scope, &mut false, false, false)?;
+            let plan = plan_container(&snapshot, draft, scope, true, &None, false, false)?;
+            Ok::<_, SettingsUiError>(persist_plan(&scratch, &snapshot.settings, &plan))
+        };
+        let old_origin = "http://127.0.0.1:7777";
+        let moved_origin = "http://127.0.0.1:8888";
+        let initial = attempt(&mut draft, old_origin, false, None).unwrap_err();
+        let declined_token = initial.confirmation_token.unwrap();
+        let moved = attempt(&mut draft, moved_origin, false, None).unwrap_err();
+        assert!(moved.host.is_some());
+        assert!(moved.confirmation_token.is_none());
+        let still_blocked = attempt(&mut draft, moved_origin, true, None).unwrap_err();
+        assert_eq!(still_blocked.code, "CONFIRM_REQUIRED");
+        assert_eq!(fs::read(scratch.secrets()).unwrap(), first);
+
+        let still_blocked = attempt(&mut draft, moved_origin, true, Some(&declined_token)).unwrap_err();
+        let token_for_first = still_blocked.confirmation_token.unwrap();
+        assert_eq!(fs::read(scratch.secrets()).unwrap(), first);
+        fs::write(scratch.secrets(), second).unwrap();
+        let changed = attempt(&mut draft, moved_origin, true, Some(&token_for_first)).unwrap_err();
+        let token_for_second = changed.confirmation_token.unwrap();
+        assert_eq!(fs::read(scratch.secrets()).unwrap(), second);
+        let restored = container_of("FAKE_MANUALLY_RESTORED");
+        fs::write(scratch.secrets(), &restored).unwrap();
+        assert_eq!(attempt(&mut draft, moved_origin, true, Some(&token_for_second)).unwrap_err().code, "STALE_DRAFT");
+        assert_eq!(fs::read(scratch.secrets()).unwrap(), restored);
+
+        fs::write(scratch.secrets(), second).unwrap();
+        let new_challenge = attempt(&mut draft, moved_origin, true, None).unwrap_err();
+        let token_for_second = new_challenge.confirmation_token.unwrap();
+        let applied = attempt(&mut draft, moved_origin, true, Some(&token_for_second)).unwrap();
+        assert_eq!(applied.connections[0].transcription_url.as_str(), format!("{moved_origin}/audio/transcriptions"));
+
+        fs::write(scratch.secrets(), second).unwrap();
+        assert!(attempt(&mut draft, moved_origin, true, Some(&token_for_second)).is_err());
+        assert_eq!(fs::read(scratch.secrets()).unwrap(), second);
+    }
+
+    #[tokio::test]
+    async fn stored_key_requires_confirmation_for_the_specific_origin_for_apply_and_models() {
+        use axum::{routing::get, Json, Router};
+        use std::sync::atomic::AtomicUsize;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&requests);
+        let fixture = Router::new().route("/models", get(move |headers: axum::http::HeaderMap| {
+            let hits = Arc::clone(&hits);
+            async move {
+                assert_eq!(headers["authorization"].to_str().unwrap(), format!("Bearer {}", "FAKE_SAVED_CONNECTION_KEY"));
+                hits.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!({"data":[{"id":"asr"}, {"id":"leaked-FAKE_SAVED_CONNECTION_KEY"}, {"id":"leaked-FAKE_KEY_ONE"}]}))
+            }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+        let snapshot = connection_snapshot();
+        let id = &snapshot.connections[0].id;
+        let mut draft = SettingsDraft::new(1);
+        let refused = plan_connection_apply(&snapshot, &mut draft, Some(id.clone()), connection_card(&base), None, false).err().unwrap();
+        assert_eq!(refused.code, "CONFIRM_REQUIRED");
+        assert_eq!(refused.host.as_deref(), Some(&base[7..]));
+        assert!(!refused.message.contains("private"));
+        assert!(!refused.message.contains("FAKE_SAVED_CONNECTION_KEY"));
+        assert!(plan_connection_apply(&snapshot, &mut draft, Some(id.clone()), connection_card("http://localhost:7777"), None, true).is_err());
+        let (_, approved) = plan_connection_apply(&snapshot, &mut draft, Some(id.clone()), connection_card(&base), None, true).unwrap();
+        assert_eq!(approved[0].key.as_str(), "FAKE_SAVED_CONNECTION_KEY");
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        let state = PreferencesState::new(PathBuf::from("fixture/settings.json"), Arc::new(SharedRuntime::new(Arc::clone(&snapshot))), Arc::new(Provider::new()), None);
+        // Both discovery commands call the same preparation path. A new draft
+        // must not inherit the authorization granted while planning the apply.
+        *state.draft.lock() = Some(SettingsDraft::new(2));
+        let draft_card = connection_card(&base);
+        for _ in 0..2 {
+            assert_eq!(prepare_models(&state, Some(id), &draft_card, None, false).err().unwrap().code, "CONFIRM_REQUIRED");
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        let runtime = crate::backend::OpenAiRuntime::new();
+        let mut permits: Vec<_> = (0..4).map(|_| runtime.try_admit().unwrap()).collect();
+        let request = prepare_models(&state, Some(id), &draft_card, None, true).unwrap();
+        assert_eq!(request.fetch(&runtime).await.unwrap_err().code, "SERVER_BUSY");
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        drop(permits.pop());
+        let origin = draft_card.endpoints().unwrap().transcription.origin();
+        let cancel = openai::CancelToken::default();
+        let _origin_guard = runtime.locks.acquire(&origin, &cancel).await.unwrap();
+        for _ in 0..2 {
+            let request = prepare_models(&state, Some(id), &draft_card, None, false).unwrap();
+            let models = tokio::time::timeout(std::time::Duration::from_secs(2), request.fetch(&runtime))
+                .await.expect("discovery does not take the origin lock").unwrap().unwrap();
+            assert_eq!(models, ["asr"]);
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        state.invalidate();
+        *state.draft.lock() = Some(SettingsDraft::new(3));
+        assert!(prepare_models(&state, Some(id), &draft_card, None, false).is_err());
+        server.abort();
     }
 
     /// The key draft is a difference, not the presence of text. A list that was
@@ -2697,6 +3468,7 @@ mod tests {
         let running = Settings {
             hotkey: "F2".to_owned(),
             mode: "smart".to_owned(),
+            provider: "gemini".to_owned(),
             mute_during_recording: false,
             history_limit: settings::DEFAULT_HISTORY_LIMIT,
             input_device: Some("wasapi:card-one".to_owned()),
@@ -2711,6 +3483,7 @@ mod tests {
             Settings {
                 hotkey: "stale".to_owned(),
                 mode: "verbatim".to_owned(),
+                provider: "gemini".to_owned(),
                 mute_during_recording: true,
                 history_limit: settings::DEFAULT_HISTORY_LIMIT,
                 input_device: None,
@@ -2738,6 +3511,7 @@ mod tests {
         let page_copy = Settings {
             hotkey: "stale".to_owned(),
             mode: "verbatim".to_owned(),
+            provider: "gemini".to_owned(),
             mute_during_recording: true,
             history_limit: settings::DEFAULT_HISTORY_LIMIT,
             input_device: None,
@@ -2953,6 +3727,7 @@ mod tests {
         let planned = Settings {
             hotkey: "F2".to_owned(),
             mode: "verbatim".to_owned(),
+            provider: "gemini".to_owned(),
             mute_during_recording: true,
             history_limit: settings::DEFAULT_HISTORY_LIMIT,
             input_device: None,
@@ -3018,7 +3793,7 @@ mod tests {
                 .expect("a patch"),
             container: Some(Some(container_of("FAKE_KEY_ONE\nFAKE_KEY_TWO"))),
         };
-        let plan = KeyPlan::Replace(fake_keys("FAKE_KEY_ONE\nFAKE_KEY_TWO"));
+        let plan = KeyPlan::Replace(fake_keys("FAKE_KEY_ONE\nFAKE_KEY_TWO"), Arc::default());
         let failure = transact_files(&context, &writes, &plan, &settings_of("smart"), undo)
             .expect_err("a held document must stop the transaction");
 
@@ -3040,7 +3815,7 @@ mod tests {
         );
         assert!(
             secrets::list_equal(
-                secrets::load_secret_keys(&secrets_path)
+                secrets::load_secret_store(&secrets_path).map(|store| store.keys)
                     .expect("the restored container")
                     .keys(),
                 &fake_keys("FAKE_KEY_ONE")
@@ -3087,8 +3862,8 @@ mod tests {
 
         // The obstruction goes, and the running list is written and verified.
         fs::remove_dir(&secrets_path).expect("the obstruction");
-        let plan = repair_plan(&Some(VaultBefore::Usable), fake_keys("FAKE_KEY_ONE"));
-        assert!(matches!(plan, KeyPlan::Replace(_)));
+        let plan = repair_plan(&Some(VaultBefore::Usable), fake_keys("FAKE_KEY_ONE"), Arc::default());
+        assert!(matches!(plan, KeyPlan::Replace(..)));
         let context = FileContext {
             config_path: &config,
             secrets_path: &secrets_path,
@@ -3120,6 +3895,7 @@ mod tests {
         let plan = repair_plan(
             &Some(VaultBefore::Opaque(opaque.clone())),
             fake_keys("FAKE_KEY_ONE"),
+            Arc::default(),
         );
         assert!(matches!(plan, KeyPlan::RestoreOpaque(_)));
         let writes = FileWrites {
@@ -3188,8 +3964,8 @@ mod tests {
         );
         assert!(
             matches!(
-                repair_plan(&settings_only.vault_before, fake_keys("FAKE_KEY_ONE")),
-                KeyPlan::Replace(_)
+                repair_plan(&settings_only.vault_before, fake_keys("FAKE_KEY_ONE"), Arc::default()),
+                KeyPlan::Replace(..)
             ),
             "a settings-only obligation must not describe the container as absent"
         );
@@ -3235,9 +4011,10 @@ mod tests {
         let plan = repair_plan(
             &merged.vault_before,
             fake_keys("FAKE_KEY_ONE\nFAKE_KEY_TWO"),
+            Arc::default(),
         );
         assert!(
-            matches!(plan, KeyPlan::Replace(_)),
+            matches!(plan, KeyPlan::Replace(..)),
             "a usable container is rewritten, never removed"
         );
         fs::remove_dir(&secrets_path).expect("the obstruction");
@@ -3260,7 +4037,7 @@ mod tests {
         )
         .expect("the reconciliation");
         assert!(outcome.container_verified);
-        let restored = secrets::load_secret_keys(&secrets_path).expect("the container is there");
+        let restored = secrets::load_secret_store(&secrets_path).expect("the container is there").keys;
         assert!(
             secrets::list_equal(restored.keys(), &fake_keys("FAKE_KEY_ONE\nFAKE_KEY_TWO")),
             "the ring that was running is on disk again"
@@ -3278,6 +4055,7 @@ mod tests {
         let runtime = Arc::new(SharedRuntime::new(Arc::new(RuntimeSnapshot {
             settings: settings_of("live"),
             keys: Arc::new(KeyRing::empty()),
+            connections: Arc::default(),
             revision: 1,
         })));
         let state = PreferencesState::new(
@@ -3327,6 +4105,7 @@ mod tests {
         let runtime = Arc::new(SharedRuntime::new(Arc::new(RuntimeSnapshot {
             settings: settings_of("live"),
             keys: Arc::new(KeyRing::empty()),
+            connections: Arc::default(),
             revision: 1,
         })));
         let inner = crate::Shell::new(runtime, None).0;

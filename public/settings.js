@@ -1,10 +1,11 @@
 /*
  * Speechek's settings window.
  *
- * Two sections — the ordinary settings and the API keys — over the native
- * commands of `preferences.rs`. This page is a view of a native draft: every
- * keystroke in the key field travels to the shell as a revision-checked
- * compare-and-set, and nothing here keeps a secret after the field is hidden.
+ * Four sections — Recognition, Providers, General and History — over the
+ * native commands of `preferences.rs`. This page is a view of a native draft:
+ * every keystroke in the Gemini key field travels to the shell as a
+ * revision-checked compare-and-set, and nothing here keeps a secret after the
+ * field is hidden.
  *
  * Invariants worth knowing before editing:
  *
@@ -33,6 +34,12 @@
  *    upgrades the one flow, and the flow re-reads the reason after each await.
  *  - Text from the shell and from the settings file is untrusted: it reaches
  *    the document through textContent or textarea.value only.
+ *  - An OpenAI-compatible connection card is a draft of this page alone: it is
+ *    sent whole by «Применить», the shell validates it again and is the one
+ *    that decides whether a saved key may travel to a new address. A typed or
+ *    revealed connection key leaves the DOM after an apply, when the Providers
+ *    section is left and when the window closes; the shell hears only whether
+ *    some card is unapplied, so its own close and quit can ask about it.
  */
 
 /** The runtime language snapshot every accepted view carries goes to here. */
@@ -76,10 +83,20 @@ const CMD = {
   historyDelete: 'history_delete',
   historyClear: 'history_clear',
   historySaveAudio: 'history_save_audio',
+  applyConnection: 'settings_apply_connection',
+  deleteConnection: 'settings_delete_connection',
+  checkConnection: 'settings_check_connection',
+  listConnectionModels: 'settings_list_connection_models',
+  revealConnectionKey: 'settings_reveal_connection_key',
+  setConnectionsDirty: 'settings_set_connections_dirty',
 };
 
-const SECTIONS = ['general', 'keys', 'history'];
+const SECTIONS = ['recognition', 'providers', 'general', 'history'];
+/** Section names the shell may still send from before the Providers section existed. */
+const LEGACY_SECTIONS = Object.freeze({ keys: 'providers' });
 const MODES = ['live', 'smart', 'verbatim'];
+/** The catalog names of the Gemini modes, for labels this page writes itself. */
+const MODE_LABEL_KEYS = Object.freeze({ live: 'ModeLiveLabel', smart: 'ModeSmartLabel', verbatim: 'ModeVerbatimLabel' });
 /** How long typing may rest before the draft is told about it. */
 const TYPING_IDLE_MS = 350;
 /**
@@ -105,8 +122,21 @@ let shell = Boolean(tauri?.core?.invoke && tauri?.event?.listen);
 const el = (id) => document.getElementById(id);
 
 const notice = el('preview-notice');
-const tabs = { general: el('tab-general'), keys: el('tab-keys'), history: el('tab-history') };
-const panels = { general: el('panel-general'), keys: el('panel-keys'), history: el('panel-history') };
+const tabs = Object.fromEntries(SECTIONS.map((name) => [name, el(`tab-${name}`)]));
+const panels = Object.fromEntries(SECTIONS.map((name) => [name, el(`panel-${name}`)]));
+const providerPicker = el('provider-picker');
+const configureProvider = el('configure-provider');
+const providerNotice = el('provider-notice');
+const geminiRecognition = el('gemini-recognition');
+const connectionRecognition = el('connection-recognition');
+const providerSummaryTitle = el('provider-summary-title');
+const providerSummary = el('provider-summary');
+const providersEmpty = el('providers-empty');
+const geminiCard = el('gemini-card');
+const geminiStatus = el('gemini-status');
+const connectionList = el('connection-list');
+const connectionAdd = el('connection-add');
+const connectionTemplate = el('connection-template');
 const modePicker = el('mode-picker');
 const muteToggle = el('mute-during-recording');
 const autostartToggle = el('autostart-enabled');
@@ -203,6 +233,10 @@ function translateSettings(language) {
   // The language names sort in the interface language: a switch re-sorts both
   // pickers and keeps the choice on screen.
   if (view !== null) renderDictationLanguages(selectedDictationLanguages());
+  // The connection language lists sort the same way, and the provider picker
+  // names Gemini without keys in the interface language.
+  for (const card of connections) fillConnectionLanguages(card);
+  if (view !== null) renderProvider();
   // A repaint in the new language rebuilds the history rows: their times and
   // status words are written by this page, not annotated in the markup.
   if (historyView !== null) renderHistory();
@@ -224,7 +258,7 @@ function translateSettings(language) {
 /** Newest accepted SettingsView, or null before the first open / after close. */
 let view = null;
 /** Rendered section. Only this page moves it; the shell only requests one. */
-let section = 'general';
+let section = 'recognition';
 /** Section named by the newest shell request, applied after the next open. */
 let pendingSection = null;
 /** Describes the editor currently on screen: hidden | revealed | replace. */
@@ -341,6 +375,13 @@ let deviceLoading = false;
 let deviceFailure = '';
 /** Why the host's device list could not be read; cleared by a later success. */
 let deviceListFailure = '';
+/**
+ * The provider picker holds a choice the shell has not confirmed yet. Like the
+ * device, it travels with every later general change until a view names it,
+ * and a refused change gives the picker back to the view.
+ */
+let providerDirty = false;
+let pendingProvider = null;
 /** Counts dictation events, so an older view cannot undo the newest one. */
 let dictationEvents = 0;
 /** The page dropped its draft after a successful close. */
@@ -560,6 +601,9 @@ function renderControls() {
   dictationPrimary.disabled = !usable;
   dictationSecondary.disabled = !usable;
   languageSelect.disabled = !usable;
+  providerPicker.disabled = !usable;
+  connectionAdd.disabled = !usable;
+  renderConnections();
   paintHistoryControls();
 }
 
@@ -657,9 +701,116 @@ function renderGeneral() {
     historyLimit.value = String(limit);
   }
   renderDevices();
+  renderProvider();
   // A painted native view is the truth about the controls: a complaint about an
   // earlier attempt has been answered by it.
   setError(generalError, '');
+}
+
+/* -------------------------------------------------------------------------- */
+/* Provider picker                                                            */
+/* -------------------------------------------------------------------------- */
+
+/** The providers the view names: Gemini and every applied connection. */
+function providerEntries() {
+  const reported = Array.isArray(view?.providers) ? view.providers : [];
+  return reported.filter((entry) => entry && typeof entry.id === 'string' && typeof entry.name === 'string');
+}
+
+/** The provider the general form carries: the user's pick while the shell has
+ * not confirmed it, otherwise the stored one. Never a substitute: a stored
+ * provider that is unavailable stays the value until the user picks another. */
+function currentProvider() {
+  if (providerDirty) return pendingProvider;
+  return typeof view?.provider === 'string' && view.provider !== '' ? view.provider : 'gemini';
+}
+
+/**
+ * The picker, and below it what the chosen provider has: the Gemini fields,
+ * or one summary line of a connection. An unavailable choice is named as such
+ * and kept, exactly like a saved microphone the host does not have.
+ */
+function renderProvider() {
+  if (view === null) return;
+  if (providerDirty && pendingProvider === view.provider) {
+    providerDirty = false;
+    pendingProvider = null;
+  }
+  const chosen = currentProvider();
+  const entries = providerEntries();
+  const selected = entries.find((entry) => entry.id === chosen && entry.available === true) ?? null;
+  clearChildren(providerPicker);
+  if (selected === null) {
+    const option = document.createElement('option');
+    option.value = chosen;
+    option.disabled = true;
+    setText(option, msg('SettingsRecognitionProviderUnavailable'));
+    providerPicker.appendChild(option);
+  }
+  for (const entry of entries) {
+    const option = document.createElement('option');
+    option.value = entry.id;
+    option.disabled = entry.available !== true;
+    // A provider's name is data: Gemini's own, or the one the user gave a connection.
+    setText(option, entry.kind === 'gemini' && entry.available !== true ? msg('SettingsRecognitionGeminiNoKeys') : entry.name);
+    providerPicker.appendChild(option);
+  }
+  providerPicker.selectedIndex = selected === null ? 0 : Array.from(providerPicker.options).findIndex((option) => option.value === selected.id);
+
+  geminiRecognition.hidden = selected?.kind !== 'gemini';
+  const connection = selected?.kind === 'openai' ? selected : null;
+  connectionRecognition.hidden = connection === null;
+  if (connection !== null) renderProviderSummary(connection);
+  if (selected === null) {
+    const anyAvailable = entries.some((entry) => entry.available === true);
+    setText(providerNotice, msg(anyAvailable ? 'SettingsRecognitionChooseProvider' : 'SettingsRecognitionNoProvider'));
+    show(providerNotice);
+  } else {
+    setText(providerNotice, '');
+    hide(providerNotice);
+  }
+}
+
+/** One line about the chosen connection: everything else lives in its card. */
+function renderProviderSummary(entry) {
+  setText(providerSummaryTitle, msg('SettingsRecognitionSummaryTitle', { name: entry.name }));
+  const parts = [
+    ['SettingsRecognitionSummaryHost', hostOf(entry.transcription_url)],
+    ['SettingsRecognitionSummaryModel', typeof entry.model === 'string' ? entry.model : ''],
+    ['SettingsRecognitionSummaryLanguage', entry.language ? connectionLanguageLabel(entry.language) : msg('SettingsConnectionLanguageAuto')],
+  ];
+  if (entry.cleanup?.enabled === true) parts.push(['SettingsRecognitionSummaryCleanup', entry.cleanup.model]);
+  if (Number.isSafeInteger(entry.max_fragment_seconds)) {
+    parts.push(['SettingsRecognitionSummaryFragments', msg('SettingsRecognitionSummaryFragmentsValue', { seconds: entry.max_fragment_seconds })]);
+  }
+  clearChildren(providerSummary);
+  parts.forEach(([label, value], index) => {
+    if (index > 0) providerSummary.append(' · ');
+    const name = document.createElement('span');
+    setText(name, msg(label));
+    const strong = document.createElement('b');
+    setText(strong, value);
+    providerSummary.append(name, ': ', strong);
+  });
+}
+
+function hostOf(address) {
+  try {
+    return new URL(address).host;
+  } catch {
+    return '';
+  }
+}
+
+/** Opens the card of the provider the picker names. */
+async function configureChosenProvider() {
+  if (view === null) return;
+  const chosen = currentProvider();
+  await switchSection('providers');
+  const card = chosen.startsWith(CONNECTION_PREFIX) ? connections.find((item) => item.id === chosen.slice(CONNECTION_PREFIX.length)) : null;
+  const target = card ? card.el : geminiCard;
+  target.scrollIntoView({ block: 'start' });
+  target.focus({ preventScroll: true });
 }
 
 /* -------------------------------------------------------------------------- */
@@ -807,6 +958,20 @@ function keysSummaryText() {
 function renderKeys() {
   if (view === null) return;
   setText(keysSummary, keysSummaryText());
+  // The card's own status names what dictation can use now, not the draft.
+  const gemini = providerEntries().find((entry) => entry.kind === 'gemini');
+  if (gemini?.available === true) {
+    const applied = view.keysChanged !== true && typeof view.keyCount === 'number';
+    setText(geminiStatus, applied
+      ? msg('SettingsProvidersGeminiApplied', { count: { keyCount: view.keyCount } })
+      : msg('SettingsConnectionStatusApplied'));
+    geminiStatus.dataset.kind = 'ok';
+  } else {
+    setText(geminiStatus, msg('SettingsProvidersGeminiNoKeys'));
+    delete geminiStatus.dataset.kind;
+  }
+  // Nothing can dictate yet: the section says what to do about it.
+  providersEmpty.hidden = providerEntries().some((entry) => entry.available === true);
   if (view.keyError) {
     setError(keysError, keyErrorMessage(view.keyError));
   } else {
@@ -863,8 +1028,33 @@ function applyView(next, { reopen = false, repaintGeneral } = {}) {
   // may repaint while a general send is outstanding.
   const repaint = typeof repaintGeneral === 'function' ? Boolean(repaintGeneral()) : repaintGeneral === undefined ? generalInFlight === 0 : repaintGeneral;
   if (repaint) renderGeneral();
+  else renderProvider();
   renderKeys();
+  reconcileConnections();
   renderControls();
+  noteRetryProvider();
+}
+
+/** History reads still on their way. */
+let historyLoading = 0;
+
+/** True while a Retry button may name a provider that is no longer the one
+ * chosen: a general change (the provider among it) is being written, or the
+ * list is being read again. */
+function retryStale() {
+  return generalInFlight > 0 || historyLoading > 0;
+}
+
+/** What history's Retry would use. The list names it, so a change of the
+ * chosen provider or of what is applied makes the list read again. */
+let retrySignature = '';
+function noteRetryProvider() {
+  const signature = JSON.stringify([view?.provider, providerEntries().map((entry) => [entry.id, entry.name, entry.available, entry.cleanup?.enabled ?? entry.cleanup])]);
+  if (signature === retrySignature) return;
+  retrySignature = signature;
+  if (!historyLoaded) return;
+  historyStale = true;
+  if (section === 'history') void loadHistory();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -906,7 +1096,7 @@ function revealCurrent(epoch, draftId) {
     revealEpoch === epoch &&
     view !== null &&
     view.draftId === draftId &&
-    section === 'keys'
+    section === 'providers'
   );
 }
 
@@ -1106,21 +1296,49 @@ function showKeyError(error) {
   setStatus(message);
 }
 
-function askConfirm(title, text, confirmLabel) {
+/** Questions wait for one another: one dialog, one answer handler at a time. */
+let confirmQueue = Promise.resolve();
+/** Questions asked and not answered yet, the one on screen included. */
+let confirmPending = 0;
+/** The question on screen: its liveness test and the way to refuse it. */
+let confirmShown = null;
+
+/**
+ * Asks one yes/no question. A question waits until every earlier one has been
+ * answered; `alive` is asked when its turn comes and whenever a card or the
+ * draft goes away, and a question whose subject is gone is answered no without
+ * being shown (or taken off the screen).
+ */
+function askConfirm(title, text, confirmLabel, { alive = () => true } = {}) {
+  confirmPending += 1;
+  const turn = confirmQueue.then(() => (alive() ? showConfirm(title, text, confirmLabel, alive) : false));
+  confirmQueue = turn.then(() => undefined, () => undefined);
+  return turn.finally(() => {
+    confirmPending -= 1;
+    // A close request that arrived while questions were pending is answered
+    // now, in one flow; it was merged, not dropped.
+    if (confirmPending === 0 && pendingCloseReason !== null && !closePending && !busy) void closeFlow();
+  });
+}
+
+/** Refuses the question on screen when its card or draft has gone. */
+function dropStaleConfirm() {
+  if (confirmShown !== null && !confirmShown.alive()) confirmShown.refuse();
+}
+
+function showConfirm(title, text, confirmLabel, alive) {
   return new Promise((resolve) => {
     let settled = false;
     const done = (answer) => {
       if (settled) return;
       settled = true;
+      confirmShown = null;
       dialogConfirmOk.removeEventListener('click', onOk);
       dialogConfirmCancel.removeEventListener('click', onCancel);
       dialogConfirm.removeEventListener('cancel', onCancel);
       dialogConfirm.removeEventListener('close', onClose);
       dialogConfirm.close();
       resolve(answer);
-      // A close request that arrived while this unrelated question was up is
-      // answered now, in one flow; it was merged, not dropped.
-      if (pendingCloseReason !== null && !closePending && !busy) void closeFlow();
     };
     const onOk = () => done(true);
     const onCancel = (event) => {
@@ -1137,15 +1355,17 @@ function askConfirm(title, text, confirmLabel) {
     dialogConfirmCancel.addEventListener('click', onCancel);
     dialogConfirm.addEventListener('cancel', onCancel);
     dialogConfirm.addEventListener('close', onClose);
+    confirmShown = { alive, refuse: () => done(false) };
     dialogConfirm.showModal();
   });
 }
 
 /**
- * Apply keys / Do not apply / Return for a key draft. The wording names what is
- * about to happen, because closing the window and quitting are different ends.
+ * Apply / Do not apply / Return for unapplied provider changes. The wording
+ * names what is about to happen, because closing the window and quitting are
+ * different ends; with only the Gemini key draft changed it stays about keys.
  */
-function askUnsaved(reason) {
+function askUnsaved(reason, providers = false) {
   return new Promise((resolve) => {
     let settled = false;
     const done = (answer) => {
@@ -1167,10 +1387,12 @@ function askUnsaved(reason) {
       done('return');
     };
     const onClose = () => done('return');
-    setText(dialogCloseTitle, msg('SettingsUnsavedKeysTitle'));
-    setText(dialogCloseText, reason === 'quit'
-        ? msg('SettingsUnsavedQuit')
-        : msg('SettingsUnsavedClose'));
+    const quitting = reason === 'quit';
+    setText(dialogCloseTitle, msg(providers ? 'SettingsProvidersUnsavedTitle' : 'SettingsUnsavedKeysTitle'));
+    setText(dialogCloseText, providers
+      ? msg(quitting ? 'SettingsProvidersUnsavedQuit' : 'SettingsProvidersUnsavedClose')
+      : msg(quitting ? 'SettingsUnsavedQuit' : 'SettingsUnsavedClose'));
+    setText(dialogCloseSave, msg(providers ? 'SettingsProvidersApply' : 'SettingsApplyKeys'));
     dialogCloseSave.addEventListener('click', onSave);
     dialogCloseDiscard.addEventListener('click', onDiscard);
     dialogCloseReturn.addEventListener('click', onReturn);
@@ -1290,6 +1512,7 @@ function onGeneralChange() {
     dictation_languages: selectedDictationLanguages(),
     history_limit: historyClearing !== null
       ? view.settings.history_limit : Number(historyLimit.value),
+    provider: currentProvider(),
   };
   const draftId = view.draftId;
   // Counted until its answer lands: while a general send is outstanding, no
@@ -1313,7 +1536,7 @@ async function sendGeneral(intent, settings, draftId) {
     const revision = view.revision;
     try {
       const result = await invoke(CMD.updateGeneral, { draftId, revision, settings });
-      if (intent === generalIntent && result?.applied !== true) pendingLanguage = null;
+      if (intent === generalIntent && result?.applied !== true) forgetPendingGeneral();
       if (result && result.view) applyView(result.view, { repaintGeneral: intent === generalIntent });
       if (intent !== generalIntent) return;
       if (result?.applied !== true) {
@@ -1340,7 +1563,7 @@ async function sendGeneral(intent, settings, draftId) {
       // The draft may have been closed while this answer was on its way: an
       // answer about it must not revive it in a hidden window.
       if (draftLive(draftId)) {
-        if (intent === generalIntent) pendingLanguage = null;
+        if (intent === generalIntent) forgetPendingGeneral();
         await resync({ repaintGeneral: () => intent === generalIntent });
         if (error.code !== 'STALE_DRAFT' && intent === generalIntent) {
           setGeneralFailure(error);
@@ -1380,6 +1603,14 @@ async function sendAutostart(draftId, enabled) {
     // A refused choice is rolled back; an accepted one is already in `view`.
     renderAutostart();
   }
+}
+
+/** A refused or unapplied general change gives the language and provider
+ * pickers back to the view: neither choice may ride along with the next send. */
+function forgetPendingGeneral() {
+  pendingLanguage = null;
+  providerDirty = false;
+  pendingProvider = null;
 }
 
 /** Puts a general refusal where the page can point at something: under the
@@ -1807,10 +2038,12 @@ function clearKeys() {
   if (view === null || closed || busy || closePending) return;
   void (async () => {
     if (!(await flushOrHold(msg('SettingsKeySendRetry')))) return;
+    const asked = view.draftId;
     const agreed = await askConfirm(
       msg('SettingsClearKeysTitle'),
       msg('SettingsClearKeysQuestion'),
       msg('SettingsClear'),
+      { alive: () => draftLive(asked) },
     );
     if (!agreed) return;
     // A close may have started while the question was up, and its own commands
@@ -1937,6 +2170,1070 @@ function checkKeys() {
       setStatus(messageOf(error));
     }
   })();
+}
+
+/* -------------------------------------------------------------------------- */
+/* OpenAI-compatible connections                                               */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * One card per connection. A card is this page's own draft: the applied values
+ * come from the view (`providers`, never a key), and only «Применить» sends the
+ * whole card. Checks here mirror the shell's so a mistake is named under its
+ * field at once; the shell validates again and its answer is authoritative.
+ */
+
+const CONNECTION_PREFIX = 'conn:';
+/** Every field of a card, named as the shell names it in a validation error. */
+const CONNECTION_FIELDS = Object.freeze([
+  'name', 'transcription_url', 'models_url', 'model', 'language', 'prompt', 'max_fragment_seconds',
+  'cleanup.enabled', 'cleanup.chat_url', 'cleanup.model', 'cleanup.instruction',
+]);
+/** The model fields that become comboboxes once the server listed its models. */
+const CONNECTION_COMBOS = Object.freeze(['model', 'cleanup.model']);
+/** The addresses filled in from the transcription endpoint until edited. */
+const CONNECTION_SIBLINGS = Object.freeze({ models_url: '/models', 'cleanup.chat_url': '/chat/completions' });
+const TRANSCRIPTION_SUFFIX = /\/audio\/transcriptions$/i;
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/u;
+const KEY_PATTERN = /^[^\s\u0000-\u001f\u007f-\u009f]+$/u;
+
+/** Cards on screen, in screen order: applied connections first, then drafts. */
+const connections = [];
+let connectionSerial = 0;
+/** What the shell last heard about unapplied cards. */
+let connectionsDirtyReported = false;
+/** The combobox list on screen: { card, input, list, index }, or null. */
+let openCombo = null;
+/** Help triggers built at run time, so their moved panels can follow them out. */
+const dynamicHelp = new Map();
+
+function connectionEntries() {
+  return providerEntries().filter((entry) => entry.kind === 'openai' && entry.id.startsWith(CONNECTION_PREFIX));
+}
+
+function cardLive(card) {
+  return connections.includes(card) && view !== null && !closed;
+}
+
+function defaultInstruction() {
+  return typeof view?.defaultCleanupInstruction === 'string' ? view.defaultCleanupInstruction : '';
+}
+
+/** The values a card's fields hold for an applied connection, or for a new one. */
+function connectionForm(entry) {
+  const text = (value) => (typeof value === 'string' ? value : '');
+  return {
+    name: text(entry?.name),
+    transcription_url: text(entry?.transcription_url),
+    models_url: text(entry?.models_url),
+    model: text(entry?.model),
+    language: text(entry?.language),
+    prompt: text(entry?.prompt),
+    max_fragment_seconds: Number.isSafeInteger(entry?.max_fragment_seconds) ? String(entry.max_fragment_seconds) : '',
+    'cleanup.enabled': entry?.cleanup?.enabled === true,
+    'cleanup.chat_url': text(entry?.cleanup?.chat_url),
+    'cleanup.model': text(entry?.cleanup?.model),
+    'cleanup.instruction': entry ? text(entry.cleanup?.instruction) : defaultInstruction(),
+  };
+}
+
+function readForm(card) {
+  const form = {};
+  for (const name of CONNECTION_FIELDS) {
+    const field = card.fields[name];
+    form[name] = field.type === 'checkbox' ? field.checked : field.value;
+  }
+  return form;
+}
+
+function writeForm(card, form) {
+  for (const name of CONNECTION_FIELDS) {
+    const field = card.fields[name];
+    if (field.type === 'checkbox') field.checked = form[name] === true;
+    else field.value = form[name];
+  }
+  // A stored language the list does not offer is still the stored one.
+  if (card.fields.language.value !== form.language) fillConnectionLanguages(card, form.language);
+}
+
+/** The card as the shell takes it: trimmed names and addresses, empties as null. */
+function connectionPayload(form) {
+  const fragment = form.max_fragment_seconds.trim();
+  return {
+    name: form.name.trim(),
+    transcription_url: form.transcription_url.trim(),
+    models_url: form.models_url.trim() === '' ? null : form.models_url.trim(),
+    model: form.model.trim(),
+    language: form.language === '' ? null : form.language,
+    prompt: form.prompt,
+    max_fragment_seconds: fragment === '' ? null : Number(fragment),
+    cleanup: {
+      enabled: form['cleanup.enabled'] === true,
+      chat_url: form['cleanup.chat_url'].trim(),
+      model: form['cleanup.model'].trim(),
+      instruction: form['cleanup.instruction'],
+    },
+  };
+}
+
+/** What a comparison looks at: the payload, with the fragment as it was typed. */
+function formSignature(form) {
+  return JSON.stringify({ ...connectionPayload(form), max_fragment_seconds: form.max_fragment_seconds.trim() });
+}
+
+/** True while the card holds anything the applied connection (or an empty new
+ * card) does not: a field, or a key typed into it. */
+function connectionDirty(card) {
+  if (card.fields.key.value !== '') return true;
+  return formSignature(readForm(card)) !== card.baseline;
+}
+
+function connectionTitle(card) {
+  if (card.entry) return card.entry.name;
+  const typed = card.fields.name.value.trim();
+  return typed === '' ? msg('SettingsConnectionUntitled') : typed;
+}
+
+function siblingEndpoint(address, suffix) {
+  const trimmed = address.trim().replace(/\/+$/, '');
+  return TRANSCRIPTION_SUFFIX.test(trimmed) ? trimmed.replace(TRANSCRIPTION_SUFFIX, suffix) : '';
+}
+
+/** An address that was empty or still the one derived from the transcription
+ * endpoint keeps following it; one the user wrote is left alone. */
+function resetAutofill(card) {
+  const address = card.fields.transcription_url.value;
+  for (const [name, suffix] of Object.entries(CONNECTION_SIBLINGS)) {
+    const value = card.fields[name].value.trim();
+    card.auto[name] = value === '' || value === siblingEndpoint(address, suffix);
+  }
+}
+
+function syncAutofill(card) {
+  const address = card.fields.transcription_url.value;
+  for (const [name, suffix] of Object.entries(CONNECTION_SIBLINGS)) {
+    if (card.auto[name]) card.fields[name].value = siblingEndpoint(address, suffix);
+  }
+}
+
+function connectionLanguageOptions() {
+  const reported = Array.isArray(view?.connectionLanguages) ? view.connectionLanguages : [];
+  return reported.filter((option) => typeof option?.code === 'string' && option.code !== '' && typeof option?.label === 'string');
+}
+
+function connectionLanguageLabel(code) {
+  const option = connectionLanguageOptions().find((item) => item.code === code);
+  return option ? msg(option.label) : code;
+}
+
+/** Fills a card's language list, sorted by the names the interface gives them.
+ * The value it held (or `wanted`) is kept, even when the list does not offer it. */
+function fillConnectionLanguages(card, wanted = card.fields.language.value) {
+  const select = card.fields.language;
+  const collator = new Intl.Collator(runtimeLanguage ?? 'en', { sensitivity: 'base' });
+  const options = connectionLanguageOptions()
+    .map((option) => [option.code, msg(option.label)])
+    .sort((a, b) => collator.compare(displayText(a[1]), displayText(b[1])));
+  if (wanted !== '' && !options.some(([code]) => code === wanted)) options.push([wanted, wanted]);
+  clearChildren(select);
+  for (const [value, label] of [['', msg('SettingsConnectionLanguageAuto')], ...options]) {
+    const option = document.createElement('option');
+    option.value = value;
+    setText(option, label);
+    select.appendChild(option);
+  }
+  select.value = wanted;
+}
+
+/* ---- help triggers built at run time ---------------------------------- */
+
+/** Wires one trigger and its panel like the static ones, and remembers the
+ * pair: an open panel lives in the body, so it is removed with its trigger. */
+function wireDynamicHelp(trigger, panel) {
+  wireHelpTrigger(trigger, panel);
+  dynamicHelp.set(trigger, panel);
+}
+
+/** Drops the panels whose triggers have left the document. */
+function sweepDynamicHelp() {
+  for (const [trigger, panel] of dynamicHelp) {
+    if (trigger.isConnected) continue;
+    if (helpTrigger === trigger) closeHelp();
+    panel.remove();
+    dynamicHelp.delete(trigger);
+  }
+}
+
+/* ---- building a card ---------------------------------------------------- */
+
+function createConnectionCard(entry) {
+  connectionSerial += 1;
+  const prefix = `connection-${connectionSerial}`;
+  const el = connectionTemplate.content.firstElementChild.cloneNode(true);
+  const slug = (name) => name.replace(/[^a-z0-9]+/gi, '-');
+  const part = (name) => el.querySelector(`[data-part="${name}"]`);
+  const card = {
+    el,
+    id: entry ? entry.id.slice(CONNECTION_PREFIX.length) : null,
+    entry: entry ?? null,
+    baseline: '',
+    fields: {},
+    parts: {
+      heading: part('heading'), title: part('title'), status: part('status'), keySaved: part('key-saved'),
+      keyShown: part('key-shown'), cleanup: part('cleanup'), advanced: part('advanced'),
+      modelsState: part('models-state'), state: part('state'), error: part('error'),
+    },
+    actions: Object.fromEntries(Array.from(el.querySelectorAll('[data-action]'), (node) => [node.dataset.action, node])),
+    errors: {},
+    // A connection that has no saved key (or a new card) is typed into at once.
+    keyMode: entry && entry.has_key !== false ? 'saved' : 'new',
+    revealed: '',
+    revealEpoch: 0,
+    // Grows whenever the key this card means is dropped or swapped.
+    keyEpoch: 0,
+    models: null,
+    auto: {},
+    busy: false,
+    state: '',
+    stateKind: '',
+    failure: '',
+  };
+  el.id = prefix;
+  card.parts.heading.id = `${prefix}-title`;
+  el.setAttribute('aria-labelledby', card.parts.heading.id);
+  for (const node of el.querySelectorAll('[data-field]')) {
+    card.fields[node.dataset.field] = node;
+    node.id = `${prefix}-${slug(node.dataset.field)}`;
+  }
+  for (const label of el.querySelectorAll('[data-label]')) {
+    const field = card.fields[label.dataset.label];
+    if (label.tagName === 'LABEL' && field) label.htmlFor = field.id;
+    else label.id = `${prefix}-${slug(label.dataset.label)}-label`;
+  }
+  // The key has no single control: its label names the group and the field.
+  const keyLabel = el.querySelector('[data-label="key"]');
+  el.querySelector('[data-part="key-group"]').setAttribute('aria-labelledby', keyLabel.id);
+  card.fields.key.setAttribute('aria-labelledby', keyLabel.id);
+  for (const error of el.querySelectorAll('[data-error]')) {
+    error.id = `${prefix}-${slug(error.dataset.error)}-error`;
+    card.fields[error.dataset.error]?.setAttribute('aria-describedby', error.id);
+  }
+  // The model field is described by its list status as well as by its error.
+  card.parts.modelsState.id = `${prefix}-models-state`;
+  card.fields.model.setAttribute('aria-describedby', `${card.parts.modelsState.id} ${prefix}-model-error`);
+  for (const list of el.querySelectorAll('[data-combo-list]')) list.id = `${prefix}-${slug(list.dataset.comboList)}-list`;
+  applyTranslations(el);
+  for (const trigger of el.querySelectorAll('[data-help]')) {
+    const panel = el.querySelector(`[data-help-panel="${trigger.dataset.help}"]`);
+    panel.id = `${prefix}-${slug(trigger.dataset.help)}-help`;
+    trigger.setAttribute('aria-controls', panel.id);
+    trigger.setAttribute('aria-describedby', panel.id);
+    wireDynamicHelp(trigger, panel);
+  }
+  fillConnectionLanguages(card, '');
+  const form = connectionForm(entry);
+  writeForm(card, form);
+  card.baseline = formSignature(form);
+  resetAutofill(card);
+  // «Дополнительно» stays folded while it holds nothing the user set.
+  card.parts.advanced.open = form.max_fragment_seconds !== ''
+    || (form.models_url.trim() !== '' && form.models_url.trim() !== siblingEndpoint(form.transcription_url, CONNECTION_SIBLINGS.models_url));
+  wireConnectionCard(card);
+  return card;
+}
+
+function wireConnectionCard(card) {
+  const { el } = card;
+  const edited = (event) => {
+    const name = event.target?.dataset?.field;
+    if (name) onConnectionEdit(card, name);
+  };
+  el.addEventListener('input', edited);
+  // A checkbox and a select report their change once; text fields already did on input.
+  el.addEventListener('change', (event) => {
+    if (event.target.type === 'checkbox' || event.target.tagName === 'SELECT') edited(event);
+  });
+  el.addEventListener('click', (event) => {
+    const option = event.target.closest('[role="option"]');
+    if (option && el.contains(option)) {
+      const input = option.closest('.combo-wrap').querySelector('[data-field]');
+      pickComboOption(card, input, option.textContent);
+      return;
+    }
+    const toggle = event.target.closest('[data-combo-toggle]');
+    if (toggle) {
+      const input = card.fields[toggle.dataset.comboToggle];
+      if (openCombo?.input === input) closeCombo();
+      else openComboFor(card, input);
+      input.focus();
+      return;
+    }
+    const action = event.target.closest('[data-action]')?.dataset.action;
+    if (!action || !controlsReady() || card.busy) return;
+    if (action === 'key-show') void toggleConnectionKey(card);
+    else if (action === 'key-replace') replaceConnectionKey(card);
+    else if (action === 'key-cancel') cancelConnectionKey(card);
+    else if (action === 'models') void listConnectionModels(card);
+    else if (action === 'reset-instruction') resetConnectionInstruction(card);
+    else if (action === 'check') void checkConnection(card);
+    else if (action === 'apply') void applyConnectionCard(card);
+    else if (action === 'delete') void deleteConnection(card);
+  });
+  // A pick from the list must not blur the field it fills.
+  el.addEventListener('mousedown', (event) => {
+    if (event.target.closest('.combo-list, [data-combo-toggle]')) event.preventDefault();
+  });
+  el.addEventListener('keydown', (event) => onComboKey(card, event));
+  el.addEventListener('focusout', (event) => {
+    if (openCombo?.card === card && event.target === openCombo.input && !openCombo.input.closest('.combo-wrap').contains(event.relatedTarget)) closeCombo();
+  });
+}
+
+/** A new empty card at the end of the list; nothing exists before «Применить». */
+function addConnection() {
+  if (!controlsReady()) return;
+  const card = createConnectionCard(null);
+  connections.push(card);
+  connectionList.appendChild(card.el);
+  renderConnection(card);
+  card.el.scrollIntoView({ block: 'nearest' });
+  card.fields.name.focus();
+}
+
+function removeConnectionCard(card) {
+  if (openCombo?.card === card) closeCombo();
+  card.el.remove();
+  const index = connections.indexOf(card);
+  if (index !== -1) connections.splice(index, 1);
+  wipeConnectionSecrets(card);
+  sweepDynamicHelp();
+  // A question about this card that is still waiting or on screen is moot.
+  dropStaleConfirm();
+}
+
+/**
+ * Drops every copy of a card's key the page holds: the revealed value in its
+ * state and in its node, the typed replacement, and, for a card that has left
+ * the document, the translation records of its whole subtree. The key epoch
+ * grows, so a command snapshotted with the typed key before this is void.
+ */
+function wipeConnectionSecrets(card) {
+  card.revealEpoch += 1;
+  card.keyEpoch += 1;
+  card.revealed = '';
+  card.parts.keyShown.textContent = '';
+  card.fields.key.value = '';
+  if (card.el.isConnected) return;
+  for (const node of Array.from(retainedText.keys())) {
+    if (card.el.contains(node)) retainedText.delete(node);
+  }
+}
+
+function clearConnectionCards() {
+  for (const card of connections.slice()) removeConnectionCard(card);
+}
+
+/**
+ * Brings the cards in line with the view: a card for every applied
+ * connection, in the view's order and ahead of the drafts. A card the user
+ * has not touched follows the applied values; an edited one keeps its edits
+ * and only learns the new baseline. A connection that is gone (deleted
+ * elsewhere) takes an untouched card with it and leaves an edited one as a
+ * new draft, so nothing typed is lost.
+ */
+function reconcileConnections() {
+  if (view === null || closed) return;
+  const entries = connectionEntries();
+  const firstDraft = () => connections.find((card) => card.id === null) ?? null;
+  const ids = new Set();
+  for (const entry of entries) {
+    const id = entry.id.slice(CONNECTION_PREFIX.length);
+    ids.add(id);
+    let card = connections.find((item) => item.id === id);
+    if (!card) {
+      card = createConnectionCard(entry);
+      const before = firstDraft();
+      connections.splice(before === null ? connections.length : connections.indexOf(before), 0, card);
+      connectionList.insertBefore(card.el, before?.el ?? null);
+      continue;
+    }
+    const untouched = !connectionDirty(card);
+    card.entry = entry;
+    const form = connectionForm(entry);
+    if (untouched) {
+      writeForm(card, form);
+      resetAutofill(card);
+    }
+    card.baseline = formSignature(form);
+    if (entry.has_key === false && card.keyMode === 'saved') card.keyMode = 'new';
+  }
+  for (const card of connections.slice()) {
+    if (card.id === null || ids.has(card.id)) continue;
+    if (!connectionDirty(card)) {
+      removeConnectionCard(card);
+      continue;
+    }
+    card.id = null;
+    card.entry = null;
+    card.keyMode = 'new';
+    card.revealed = '';
+    card.revealEpoch += 1;
+    card.baseline = formSignature(connectionForm(null));
+  }
+  renderConnections();
+  void reportConnectionsDirty();
+}
+
+/* ---- rendering ------------------------------------------------------------ */
+
+function renderConnections() {
+  for (const card of connections) renderConnection(card);
+}
+
+function renderConnection(card) {
+  const dirty = connectionDirty(card);
+  setText(card.parts.title, connectionTitle(card));
+  const status = card.entry ? (dirty ? 'SettingsConnectionStatusChanged' : 'SettingsConnectionStatusApplied') : 'SettingsConnectionStatusNew';
+  setText(card.parts.status, msg(status));
+  card.parts.status.dataset.kind = card.entry && !dirty ? 'ok' : 'draft';
+  card.el.dataset.state = card.entry && !dirty ? 'applied' : 'draft';
+
+  // The key: «•••• сохранён», the revealed value, or a field for a new one.
+  const saved = card.keyMode === 'saved';
+  card.parts.keySaved.hidden = !saved || card.revealed !== '';
+  card.parts.keyShown.hidden = !saved || card.revealed === '';
+  card.parts.keyShown.textContent = saved ? card.revealed : '';
+  card.fields.key.hidden = saved;
+  card.actions['key-show'].hidden = !saved;
+  setText(card.actions['key-show'], msg(card.revealed === '' ? 'SettingsConnectionKeyShow' : 'SettingsConnectionKeyHide'));
+  card.actions['key-replace'].hidden = !saved;
+  card.actions['key-cancel'].hidden = saved || !card.entry || card.entry.has_key === false;
+
+  card.parts.cleanup.hidden = !card.fields['cleanup.enabled'].checked;
+
+  for (const node of card.el.querySelectorAll('[data-error]')) {
+    const error = card.errors[node.dataset.error] ?? '';
+    setError(node, error);
+    const field = card.fields[node.dataset.error];
+    if (!field) continue;
+    if (error === '') field.removeAttribute('aria-invalid');
+    else field.setAttribute('aria-invalid', 'true');
+  }
+  renderCombos(card);
+  setText(card.parts.modelsState, card.models === null ? '' : msg('SettingsConnectionModelsReceived', { count: card.models.length }));
+  setText(card.parts.state, card.state);
+  if (card.stateKind) card.parts.state.dataset.kind = card.stateKind;
+  else delete card.parts.state.dataset.kind;
+  setError(card.parts.error, card.failure);
+
+  // While a command runs the card holds still: text is frozen, not disabled,
+  // so the field keeps its focus and nothing typed can slip past the send.
+  const ready = controlsReady();
+  for (const field of Object.values(card.fields)) {
+    if (field.type === 'checkbox' || field.tagName === 'SELECT') field.disabled = !ready || card.busy;
+    else {
+      field.disabled = !ready;
+      field.readOnly = card.busy;
+    }
+  }
+  for (const button of card.el.querySelectorAll('button:not(.settings-help)')) button.disabled = !ready || card.busy;
+}
+
+function renderCombos(card) {
+  for (const name of CONNECTION_COMBOS) {
+    const input = card.fields[name];
+    const wrap = input.closest('.combo-wrap');
+    const list = wrap.querySelector('.combo-list');
+    const toggle = wrap.querySelector('[data-combo-toggle]');
+    if (card.models === null) {
+      if (openCombo?.input === input) closeCombo();
+      for (const attribute of ['role', 'aria-autocomplete', 'aria-controls', 'aria-expanded', 'aria-activedescendant']) input.removeAttribute(attribute);
+      toggle.hidden = true;
+      list.hidden = true;
+      clearChildren(list);
+      continue;
+    }
+    input.setAttribute('role', 'combobox');
+    input.setAttribute('aria-autocomplete', 'none');
+    input.setAttribute('aria-controls', list.id);
+    if (!input.hasAttribute('aria-expanded')) input.setAttribute('aria-expanded', 'false');
+    toggle.hidden = false;
+    if (list.childElementCount !== card.models.length || card.models.some((model, index) => list.children[index].textContent !== model)) {
+      clearChildren(list);
+      card.models.forEach((model, index) => {
+        const option = document.createElement('li');
+        option.id = `${list.id}-${index}`;
+        option.setAttribute('role', 'option');
+        option.setAttribute('aria-selected', 'false');
+        option.textContent = model;
+        list.appendChild(option);
+      });
+    }
+  }
+  paintCombo();
+}
+
+/* ---- combobox ------------------------------------------------------------- */
+
+function comboOptions(input) {
+  return Array.from(input.closest('.combo-wrap').querySelectorAll('[role="option"]'));
+}
+
+function paintCombo() {
+  if (openCombo === null) return;
+  const options = comboOptions(openCombo.input);
+  options.forEach((option, index) => {
+    option.classList.toggle('is-active', index === openCombo.index);
+    option.setAttribute('aria-selected', String(option.textContent === openCombo.input.value));
+  });
+  const active = options[openCombo.index];
+  if (active) {
+    openCombo.input.setAttribute('aria-activedescendant', active.id);
+    active.scrollIntoView({ block: 'nearest' });
+  } else {
+    openCombo.input.removeAttribute('aria-activedescendant');
+  }
+}
+
+function openComboFor(card, input, index) {
+  if (input.getAttribute('role') !== 'combobox' || input.readOnly || input.disabled) return;
+  if (openCombo !== null && openCombo.input !== input) closeCombo();
+  const list = input.closest('.combo-wrap').querySelector('.combo-list');
+  const current = comboOptions(input).findIndex((option) => option.textContent === input.value);
+  openCombo = { card, input, list, index: index ?? current };
+  list.hidden = false;
+  input.setAttribute('aria-expanded', 'true');
+  paintCombo();
+}
+
+function closeCombo() {
+  if (openCombo === null) return;
+  openCombo.list.hidden = true;
+  openCombo.input.setAttribute('aria-expanded', 'false');
+  openCombo.input.removeAttribute('aria-activedescendant');
+  openCombo = null;
+}
+
+function pickComboOption(card, input, value) {
+  if (input.readOnly || input.disabled) return;
+  input.value = value;
+  closeCombo();
+  input.focus();
+  onConnectionEdit(card, input.dataset.field);
+}
+
+/** Arrows open the list and move through it, Enter picks, Escape closes it. */
+function onComboKey(card, event) {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement) || input.getAttribute('role') !== 'combobox') return;
+  const count = comboOptions(input).length;
+  if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && count > 0) {
+    event.preventDefault();
+    if (openCombo?.input !== input) {
+      openComboFor(card, input);
+      return;
+    }
+    const step = event.key === 'ArrowDown' ? 1 : -1;
+    const from = openCombo.index < 0 ? (step > 0 ? -1 : 0) : openCombo.index;
+    openCombo.index = (from + step + count) % count;
+    paintCombo();
+    return;
+  }
+  if (event.key === 'Enter' && openCombo?.input === input && openCombo.index >= 0) {
+    event.preventDefault();
+    pickComboOption(card, input, comboOptions(input)[openCombo.index].textContent);
+    return;
+  }
+  if (event.key === 'Escape' && openCombo?.input === input) {
+    // The list goes first; a help card or a dialog behind it is not closed too.
+    event.preventDefault();
+    event.stopPropagation();
+    closeCombo();
+  }
+}
+
+/* ---- editing -------------------------------------------------------------- */
+
+function onConnectionEdit(card, name) {
+  if (name === 'transcription_url') syncAutofill(card);
+  if (Object.hasOwn(CONNECTION_SIBLINGS, name)) card.auto[name] = false;
+  if (name === 'cleanup.enabled' && card.fields['cleanup.enabled'].checked) syncAutofill(card);
+  // An edit answers the complaint about this field, and a check or an apply
+  // result no longer describes what the card holds.
+  delete card.errors[name];
+  if (name === 'transcription_url') for (const sibling of Object.keys(CONNECTION_SIBLINGS)) delete card.errors[sibling];
+  card.state = '';
+  card.stateKind = '';
+  card.failure = '';
+  if (openCombo?.input === card.fields[name]) paintCombo();
+  renderConnection(card);
+  void reportConnectionsDirty();
+}
+
+function replaceConnectionKey(card) {
+  wipeConnectionSecrets(card);
+  card.keyMode = 'new';
+  renderConnection(card);
+  card.fields.key.focus();
+}
+
+function cancelConnectionKey(card) {
+  wipeConnectionSecrets(card);
+  card.keyMode = 'saved';
+  delete card.errors.key;
+  renderConnection(card);
+  void reportConnectionsDirty();
+  card.actions['key-replace'].focus();
+}
+
+/** Shows or hides the saved key. Only this window asks for it, and the value
+ * goes away with the section, the window and any change of the card's key. */
+async function toggleConnectionKey(card) {
+  if (card.revealed !== '') {
+    wipeConnectionSecrets(card);
+    renderConnection(card);
+    return;
+  }
+  if (card.id === null) return;
+  const epoch = ++card.revealEpoch;
+  try {
+    const answer = await invoke(CMD.revealConnectionKey, { id: card.id });
+    if (!cardLive(card) || card.revealEpoch !== epoch || card.keyMode !== 'saved' || section !== 'providers') return;
+    card.revealed = typeof answer?.key === 'string' ? answer.key : '';
+    card.failure = '';
+  } catch (cause) {
+    if (!cardLive(card) || card.revealEpoch !== epoch) return;
+    showConnectionError(card, errorOf(cause));
+  }
+  renderConnection(card);
+}
+
+function resetConnectionInstruction(card) {
+  card.fields['cleanup.instruction'].value = defaultInstruction();
+  onConnectionEdit(card, 'cleanup.instruction');
+  card.fields['cleanup.instruction'].focus();
+}
+
+/** Every typed or revealed connection key leaves the page; an applied card
+ * that was being given a new key keeps its saved one. */
+function forgetConnectionSecrets() {
+  for (const card of connections) {
+    wipeConnectionSecrets(card);
+    if (card.entry && card.entry.has_key !== false) card.keyMode = 'saved';
+    delete card.errors.key;
+  }
+  renderConnections();
+  void reportConnectionsDirty();
+}
+
+/** «Не применять»: drafts go, applied cards return to what is applied. */
+function discardConnectionDrafts() {
+  for (const card of connections.slice()) {
+    if (card.entry === null) {
+      removeConnectionCard(card);
+      continue;
+    }
+    writeForm(card, connectionForm(card.entry));
+    resetAutofill(card);
+    card.errors = {};
+    card.state = '';
+    card.stateKind = '';
+    card.failure = '';
+  }
+  forgetConnectionSecrets();
+}
+
+/** The reports to the shell, one after another, so they cannot arrive reordered. */
+let connectionsDirtySent = Promise.resolve();
+
+/**
+ * Tells the shell whether some card is unapplied, so a native close or quit
+ * asks about it too. Only a change is sent, behind every earlier report; the
+ * answer settles once the shell has taken all of them, and a lost report is
+ * sent again by the next edit.
+ */
+function reportConnectionsDirty() {
+  if (!shell || view === null || closed) return connectionsDirtySent;
+  const dirty = connections.some(connectionDirty);
+  if (dirty !== connectionsDirtyReported) {
+    connectionsDirtyReported = dirty;
+    connectionsDirtySent = connectionsDirtySent
+      .then(() => invoke(CMD.setConnectionsDirty, { dirty }))
+      .catch(() => {
+        if (connectionsDirtyReported === dirty) connectionsDirtyReported = !dirty;
+      });
+  }
+  return connectionsDirtySent;
+}
+
+/* ---- validation ----------------------------------------------------------- */
+
+function endpointOf(text) {
+  const address = text.trim();
+  if (address === '' || address.includes('#')) return null;
+  let url;
+  try {
+    url = new URL(address);
+  } catch {
+    return null;
+  }
+  if (url.username !== '' || url.password !== '') return null;
+  if (url.protocol === 'https:') return url;
+  return url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname) ? url : null;
+}
+
+function modelValid(text) {
+  const model = text.trim();
+  return model !== '' && [...model].length <= 200 && !CONTROL_CHARS.test(model);
+}
+
+/**
+ * What a command sends, taken at the click: the card's values, the key it
+ * means (the one typed, or null for the saved one) and the key epoch then. A
+ * replacement is never null: an empty one fails validation before this.
+ */
+function connectionSnapshot(card) {
+  return {
+    id: card.id,
+    payload: connectionPayload(readForm(card)),
+    key: card.keyMode === 'new' ? card.fields.key.value : null,
+    keyEpoch: card.keyEpoch,
+  };
+}
+
+/**
+ * The shell's rules for what `purpose` needs: «apply» checks the whole card,
+ * «check» what a model-list request and the model comparison need, «models»
+ * only the list request. Answers `{ field: descriptor }`.
+ */
+function validateConnection(card, purpose) {
+  const form = readForm(card);
+  const errors = {};
+  const apply = purpose === 'apply';
+  const cleanup = form['cleanup.enabled'] === true;
+  if (apply) {
+    const name = form.name.trim();
+    if (name === '' || [...name].length > 40 || CONTROL_CHARS.test(name) || name.toLowerCase() === 'gemini') {
+      errors.name = msg('ConnectionNameInvalid');
+    } else if (connectionEntries().some((entry) => entry.id !== `${CONNECTION_PREFIX}${card.id}` && entry.name.toLowerCase() === name.toLowerCase())) {
+      errors.name = msg('ConnectionDuplicateName');
+    }
+  }
+  const origin = endpointOf(form.transcription_url)?.origin ?? null;
+  if (origin === null) errors.transcription_url = msg('ConnectionUrlInvalid');
+  const sameServer = (name, required) => {
+    if (form[name].trim() === '') {
+      if (required) errors[name] = name === 'models_url' ? msg('SettingsConnectionModelsUrlRequired') : msg('ConnectionUrlInvalid');
+      return;
+    }
+    const url = endpointOf(form[name]);
+    if (url === null) errors[name] = msg('ConnectionUrlInvalid');
+    else if (origin !== null && url.origin !== origin) errors[name] = msg('ConnectionOriginMismatch');
+  };
+  sameServer('models_url', !apply);
+  // Every address the card holds is checked, even one kept while cleanup is
+  // off: the key is shared, so the shell refuses a foreign server anywhere.
+  sameServer('cleanup.chat_url', apply && cleanup);
+  if (purpose !== 'models' && !modelValid(form.model)) errors.model = msg('ConnectionModelInvalid');
+  const cleanupModel = form['cleanup.model'].trim();
+  const cleanupModelNeeded = purpose !== 'models' && cleanup;
+  if (cleanupModelNeeded ? !modelValid(cleanupModel) : cleanupModel !== '' && !modelValid(cleanupModel)) {
+    errors['cleanup.model'] = msg('ConnectionModelInvalid');
+  }
+  if (card.keyMode === 'new') {
+    // A replacement that is empty is not the saved key: «Отменить замену» is.
+    const key = card.fields.key.value;
+    if (key === '') {
+      errors.key = msg('SettingsConnectionKeyRequired');
+    } else if ([...key].length > 4096 || !KEY_PATTERN.test(key)) {
+      errors.key = msg('ConnectionKeyInvalid');
+    }
+  }
+  if (apply) {
+    if ([...form.prompt].length > 4000) errors.prompt = msg('ConnectionPromptInvalid');
+    const fragment = form.max_fragment_seconds.trim();
+    if (fragment !== '' && !(/^\d+$/.test(fragment) && Number(fragment) >= 10 && Number(fragment) <= 600)) {
+      errors.max_fragment_seconds = msg('ConnectionFragmentInvalid');
+    }
+    const instruction = form['cleanup.instruction'].trim();
+    if ((cleanup && instruction === '') || [...instruction].length > 8000) errors['cleanup.instruction'] = msg('ConnectionInstructionInvalid');
+  }
+  return errors;
+}
+
+/** Puts the errors under their fields and the focus on the first one. */
+function failConnection(card, errors) {
+  const names = CONNECTION_FIELDS.concat('key').filter((name) => Object.hasOwn(errors, name));
+  if (names.length === 0) return false;
+  card.errors = { ...errors };
+  card.state = '';
+  card.stateKind = '';
+  // An error under a folded «Дополнительно» would be one nobody sees.
+  if (names.some((name) => card.parts.advanced.contains(card.fields[name]))) card.parts.advanced.open = true;
+  // The cleanup fields are not on screen while cleanup is off: their error is
+  // said on the card itself.
+  const cleanupHidden = !card.fields['cleanup.enabled'].checked;
+  const offScreen = (name) => cleanupHidden && card.parts.cleanup.contains(card.fields[name]);
+  const hidden = names.find(offScreen);
+  card.failure = hidden === undefined ? '' : errors[hidden];
+  renderConnection(card);
+  focusConnectionField(card, names.find((name) => !offScreen(name)) ?? 'cleanup.enabled');
+  return true;
+}
+
+function focusConnectionField(card, name) {
+  const field = card.fields[name];
+  if (!field) return;
+  if (card.parts.advanced.contains(field)) card.parts.advanced.open = true;
+  if (!field.hidden) field.focus();
+}
+
+/** A refusal of the shell goes under the field it names, or on the card. */
+function showConnectionError(card, error) {
+  if (error.code === 'FORBIDDEN') disableForm(messageOf(error));
+  const field = typeof error.field === 'string' ? error.field : null;
+  if (field !== null && card.fields[field]) {
+    card.errors[field] = messageOf(error);
+    // A cleanup field that is not on screen is named on the card instead.
+    const hidden = card.parts.cleanup.contains(card.fields[field]) && !card.fields['cleanup.enabled'].checked;
+    if (hidden) card.failure = messageOf(error);
+    renderConnection(card);
+    focusConnectionField(card, hidden ? 'cleanup.enabled' : field);
+    return;
+  }
+  card.failure = messageOf(error);
+  renderConnection(card);
+}
+
+/* ---- commands --------------------------------------------------------------- */
+
+/**
+ * Runs one connection command over a snapshot taken at the click. A saved key
+ * that would travel to a new address is asked about first (`confirm`), and so
+ * is the replacement of an unreadable key store on apply (`replaceToken`, the
+ * shell's own token echoed back after a yes); both may be due in one command,
+ * one after the other, and neither is asked twice. A typed key the page wiped
+ * before the command could be sent voids the command: it is never replaced by
+ * the saved key.
+ */
+async function connectionCommand(card, command, snapshot) {
+  const asked = new Set();
+  let confirm = false;
+  let replaceToken = null;
+  for (;;) {
+    if (snapshot.key !== null && card.keyEpoch !== snapshot.keyEpoch) return { dropped: true };
+    const args = { id: snapshot.id, card: snapshot.payload, key: snapshot.key, confirm };
+    if (replaceToken !== null) args.replaceToken = replaceToken;
+    try {
+      return { value: await invoke(command, args) };
+    } catch (cause) {
+      const error = errorOf(cause);
+      if (error.code !== 'CONFIRM_REQUIRED') return { error };
+      const host = typeof error.host === 'string' && error.host !== '' ? error.host : null;
+      const token = typeof error.confirmationToken === 'string' && error.confirmationToken !== '' ? error.confirmationToken : null;
+      if (host === null && (token === null || command !== CMD.applyConnection)) return { error };
+      const question = host !== null ? `origin:${host}` : 'store';
+      if (asked.has(question)) return { error };
+      asked.add(question);
+      const alive = () => cardLive(card);
+      const agreed = host !== null
+        ? await askConfirm(
+          msg('SettingsConnectionOriginTitle'),
+          msg('SettingsConnectionOriginQuestion', { name: typeof error.name === 'string' ? error.name : connectionTitle(card), host }),
+          msg('SettingsConnectionOriginConfirm'),
+          { alive },
+        )
+        : await askConfirm(msg('SettingsApplyConfirmTitle'), messageOf(error), msg('SettingsConnectionApply'), { alive });
+      if (!agreed || !cardLive(card)) return { canceled: true };
+      if (host !== null) confirm = true;
+      else replaceToken = token;
+    }
+  }
+}
+
+/** Card commands still running; a close waits for every one of them. */
+const cardOperations = new Set();
+
+/** Waits until no card command runs any more. */
+async function settleCardOperations() {
+  while (cardOperations.size > 0) await Promise.allSettled(Array.from(cardOperations));
+}
+
+/** Marks a card busy for one command, and frees it whatever happens. */
+async function withCardBusy(card, state, task) {
+  card.busy = true;
+  card.state = state;
+  card.stateKind = '';
+  card.failure = '';
+  closeCombo();
+  renderConnection(card);
+  const running = (async () => task())();
+  cardOperations.add(running);
+  try {
+    return await running;
+  } finally {
+    cardOperations.delete(running);
+    card.busy = false;
+    if (cardLive(card)) renderConnection(card);
+    // A close request that arrived while this held the card is answered now.
+    if (pendingCloseReason !== null && !closePending && !busy) void closeFlow();
+  }
+}
+
+async function checkConnection(card) {
+  if (failConnection(card, validateConnection(card, 'check'))) return;
+  card.errors = {};
+  const snapshot = connectionSnapshot(card);
+  await withCardBusy(card, msg('SettingsConnectionChecking'), async () => {
+    const answer = await connectionCommand(card, CMD.checkConnection, snapshot);
+    if (!cardLive(card)) return;
+    card.state = '';
+    if (answer.canceled) return;
+    if (answer.dropped) {
+      card.failure = msg('SettingsConnectionKeyDropped');
+      return;
+    }
+    if (answer.error) {
+      showConnectionError(card, answer.error);
+      return;
+    }
+    const report = answer.value ?? {};
+    const missing = Array.isArray(report.missing) ? report.missing.filter((model) => typeof model === 'string') : [];
+    if (report.status === 'ok') {
+      card.state = msg('SettingsConnectionCheckOk');
+      card.stateKind = 'ok';
+    } else if (report.status === 'model_missing') {
+      card.state = msg('SettingsConnectionCheckMissing', { model: missing.join(', ') });
+      card.stateKind = 'warning';
+    } else if (report.status === 'denied' || report.status === 'forbidden') {
+      card.state = msg(report.status === 'denied' ? 'SettingsConnectionCheckDenied' : 'SettingsConnectionCheckForbidden');
+      card.stateKind = 'denied';
+    } else {
+      card.state = msg('SettingsConnectionCheckFailed', { category: report.category ?? msg('InternalError') });
+      card.stateKind = 'denied';
+    }
+  });
+}
+
+async function listConnectionModels(card) {
+  if (failConnection(card, validateConnection(card, 'models'))) return;
+  card.errors = {};
+  const snapshot = connectionSnapshot(card);
+  await withCardBusy(card, msg('SettingsConnectionModelsLoading'), async () => {
+    const answer = await connectionCommand(card, CMD.listConnectionModels, snapshot);
+    if (!cardLive(card)) return;
+    card.state = '';
+    if (answer.canceled) return;
+    if (answer.dropped) {
+      card.failure = msg('SettingsConnectionKeyDropped');
+      return;
+    }
+    if (answer.error) {
+      // Without a list the model fields stay plain text fields.
+      card.models = null;
+      if (typeof answer.error.field === 'string' && card.fields[answer.error.field]) showConnectionError(card, answer.error);
+      else card.errors.model = messageOf(answer.error);
+      return;
+    }
+    const models = Array.isArray(answer.value?.models) ? answer.value.models.filter((model) => typeof model === 'string' && model !== '') : [];
+    card.models = Array.from(new Set(models)).sort((a, b) => a.localeCompare(b));
+  });
+}
+
+/**
+ * Applies one card whole and answers whether the shell took it. The card and
+ * the key it means are taken at the click; the write then goes through the
+ * page's serial queue like every other draft write. A typed key is dropped
+ * from the page the moment it is applied.
+ */
+async function applyConnectionCard(card) {
+  if (!cardLive(card) || card.busy) return false;
+  if (failConnection(card, validateConnection(card, 'apply'))) return false;
+  card.errors = {};
+  const snapshot = connectionSnapshot(card);
+  setStatus(msg('SettingsConnectionApplying'));
+  return withCardBusy(card, msg('SettingsConnectionApplying'), () => enqueue(async () => {
+    if (!cardLive(card)) return false;
+    const answer = await connectionCommand(card, CMD.applyConnection, snapshot);
+    if (!cardLive(card)) return false;
+    card.state = '';
+    if (answer.canceled) {
+      setStatus('');
+      return false;
+    }
+    if (answer.dropped) {
+      card.failure = msg('SettingsConnectionKeyDropped');
+      setStatus(msg('SettingsConnectionKeyDropped'));
+      return false;
+    }
+    if (answer.error) {
+      if (answer.error.code === 'SAVE_PARTIAL') {
+        partialObligation = true;
+        setText(partialWarning, messageOf(answer.error));
+        show(partialWarning);
+      }
+      setStatus(messageOf(answer.error));
+      showConnectionError(card, answer.error);
+      return false;
+    }
+    if (typeof answer.value?.id === 'string' && answer.value.id !== '') card.id = answer.value.id;
+    wipeConnectionSecrets(card);
+    card.keyMode = 'saved';
+    if (answer.value?.view) applyView(answer.value.view);
+    // The applied values are what the card holds now, as the shell stored them.
+    if (card.entry) {
+      writeForm(card, connectionForm(card.entry));
+      resetAutofill(card);
+    }
+    card.state = msg('SettingsConnectionApplied');
+    card.stateKind = 'ok';
+    setStatus(msg('SettingsConnectionApplied'));
+    void reportConnectionsDirty();
+    return true;
+  }));
+}
+
+/** Deletes a card after a question that names it. An applied connection is
+ * removed from the key store at once; a draft only leaves the window. */
+async function deleteConnection(card) {
+  const agreed = await askConfirm(
+    msg('SettingsConnectionDeleteTitle'),
+    msg('SettingsConnectionDeleteQuestion', { name: connectionTitle(card) }),
+    msg('SettingsConnectionDeleteAction'),
+    { alive: () => cardLive(card) },
+  );
+  if (!agreed || !cardLive(card) || card.busy) return;
+  if (card.id === null) {
+    removeConnectionCard(card);
+    void reportConnectionsDirty();
+    setStatus(msg('SettingsConnectionDeleted'));
+    connectionAdd.focus();
+    return;
+  }
+  await withCardBusy(card, '', () => enqueue(async () => {
+    if (!cardLive(card)) return;
+    try {
+      const answer = await invoke(CMD.deleteConnection, { id: card.id });
+      if (!cardLive(card)) return;
+      // The card goes before the view lands: an edited card of a connection
+      // that is gone would otherwise stay behind as a draft.
+      removeConnectionCard(card);
+      if (answer?.view) applyView(answer.view);
+      void reportConnectionsDirty();
+      setStatus(msg('SettingsConnectionDeleted'));
+      connectionAdd.focus();
+    } catch (cause) {
+      const error = errorOf(cause);
+      if (error.code === 'SAVE_PARTIAL') {
+        partialObligation = true;
+        setText(partialWarning, messageOf(error));
+        show(partialWarning);
+      }
+      setStatus(messageOf(error));
+      if (cardLive(card)) showConnectionError(card, error);
+    }
+  }));
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2160,16 +3457,25 @@ function historyRow(entry) {
   const duration = document.createElement('span');
   duration.className = 'history-duration';
   setText(duration, historyDuration(entry.durationMs));
+  // A recording without text says why on a line of its own under the header:
+  // the header is already full with the retry that names its provider.
+  const failed = text === '' && status !== 'transcribing';
   const preview = document.createElement('span');
-  preview.className = text === '' && status !== 'transcribing' ? 'history-preview error' : 'history-preview';
-  setText(preview, historyPreview(entry, status));
-  toggle.append(glyph, time, duration, preview);
+  preview.className = 'history-preview';
+  setText(preview, failed ? '' : historyPreview(entry, status));
+  toggle.append(glyph, time, duration);
+  const method = historyMethod(entry.method);
+  if (method !== null) {
+    const chip = document.createElement('span');
+    chip.className = 'history-method';
+    setText(chip, method);
+    toggle.append(chip);
+  }
+  toggle.append(preview);
   head.append(toggle);
   // A recording without text is the one a retry is for: the header carries it
   // where the row is read, and the body carries it where the text is.
-  if (status !== 'recognized') {
-    head.append(historyButton('settings-button history-retry', msg('SettingsHistoryRetry'), () => void retryHistory(entry.id)));
-  }
+  if (status !== 'recognized') head.append(...historyRetryControls(entry.id, 'head'));
   // A recording without text keeps its Copy button in place, disabled, so the
   // two actions stay where the eye last found them.
   const copy = historyIconButton('settings-button history-icon-button history-copy', 'copy', () => void copyHistoryText(entry.id));
@@ -2193,7 +3499,7 @@ function historyRow(entry) {
   const actions = document.createElement('div');
   actions.className = 'settings-actions';
   actions.append(
-    historyButton('settings-button history-retry', msg('SettingsHistoryRetry'), () => void retryHistory(entry.id)),
+    ...historyRetryControls(entry.id, 'body'),
     historyButton('settings-button', msg('SettingsHistorySaveAudio'), () => void saveHistoryAudio(entry.id)),
   );
   body.append(actions);
@@ -2208,8 +3514,60 @@ function historyRow(entry) {
   const failure = document.createElement('p');
   failure.className = 'error history-row-error';
   setError(failure, historyDeleteErrors.get(entry.id) ?? '');
-  row.append(head, retryFailure, failure, body);
+  row.append(head);
+  if (failed) {
+    const reason = document.createElement('p');
+    reason.className = 'history-fail-line';
+    setText(reason, historyPreview(entry, status));
+    row.append(reason);
+  }
+  row.append(retryFailure, failure, body);
   return row;
+}
+
+/** The way a recording was recognized, as the shell stored it for its take:
+ * a Gemini mode, or a connection under the name it had then. Older records
+ * carry no way and get no label. */
+function historyMethod(method) {
+  if (method?.provider === 'gemini' && Object.hasOwn(MODE_LABEL_KEYS, method.mode)) {
+    return msg('SettingsRecognitionMethodGemini', { mode: msg(MODE_LABEL_KEYS[method.mode]) });
+  }
+  if (method?.provider === 'openai' && typeof method.name === 'string' && method.name !== '') {
+    return method.cleanup === true ? msg('SettingsRecognitionMethodCleanup', { name: method.name }) : method.name;
+  }
+  return null;
+}
+
+/**
+ * Retry names the provider it will use — the one chosen now, with its current
+ * settings. When that provider is unavailable the button is disabled and a «?»
+ * beside it says why.
+ */
+function historyRetryControls(id, place) {
+  const provider = typeof historyView?.retryProvider === 'string' && historyView.retryProvider !== '' ? historyView.retryProvider : null;
+  // The provider this button names is the one its retry expects.
+  const expected = typeof historyView?.retryProviderId === 'string' ? historyView.retryProviderId : null;
+  const button = historyButton('settings-button history-retry', provider === null ? msg('SettingsHistoryRetry') : msg('SettingsRecognitionRetryVia', { provider }), () => void retryHistory(id, expected));
+  if (expected === null) button.dataset.noProvider = '';
+  const reason = historyView?.retryDisabledReason;
+  if (!reason || typeof reason.key !== 'string') return [button];
+  const trigger = document.createElement('button');
+  trigger.type = 'button';
+  trigger.className = 'settings-help';
+  trigger.textContent = '?';
+  setText(trigger, msg('SettingsRecognitionRetryHelpAria'), 'ariaLabel');
+  trigger.setAttribute('aria-expanded', 'false');
+  const panel = document.createElement('div');
+  panel.className = 'settings-help-panel';
+  panel.setAttribute('role', 'tooltip');
+  panel.id = `history-retry-help-${place}-${id}`;
+  panel.hidden = true;
+  setText(panel, reason);
+  trigger.setAttribute('aria-controls', panel.id);
+  trigger.setAttribute('aria-describedby', panel.id);
+  button.setAttribute('aria-describedby', panel.id);
+  wireDynamicHelp(trigger, panel);
+  return [button, trigger, panel];
 }
 
 function setHistoryRowError(id, text) {
@@ -2310,24 +3668,34 @@ async function copyHistoryText(id) {
 }
 
 /**
- * Retries one recording: the shell transcribes the stored audio again in the
- * mode the general settings name, and the stored text is replaced by the new
- * one. Only one retry may run — the shell refuses a second — so every Retry
- * waits for this answer.
+ * Retries one recording: the shell transcribes the stored audio again with the
+ * provider chosen now and its current settings (a Gemini mode, or a connection
+ * with its cleanup), and the stored text and way are replaced together. The
+ * provider the button named travels with the request; the shell refuses it
+ * when the choice has changed since, and the list is read again. Only one retry
+ * may run — the shell refuses a second — so every Retry waits for this answer.
  */
-async function retryHistory(id) {
-  if (!controlsReady() || historyClearing !== null || historyRetryingId !== null) return;
+async function retryHistory(id, expectedProvider) {
+  if (!controlsReady() || historyClearing !== null || historyRetryingId !== null || retryStale()) return;
+  if (typeof expectedProvider !== 'string' || expectedProvider === '') return;
   historyRetryingId = id;
   historyRetryErrors.delete(id);
   const retryFailure = historyRowOf(id)?.querySelector('.history-retry-error');
   if (retryFailure) setError(retryFailure, '');
   paintHistoryControls();
   try {
-    const entry = await invoke(CMD.historyRetry, { id });
+    const entry = await invoke(CMD.historyRetry, { id, expectedProvider });
     historyRetryErrors.delete(id);
     if (!closed) replaceHistoryEntry(entry);
   } catch (cause) {
     const error = errorOf(cause);
+    if (error.code === 'HISTORY_PROVIDER_CHANGED') {
+      historyRetryErrors.set(id, msg('SettingsHistoryProviderChanged'));
+      setStatus(msg('SettingsHistoryProviderChanged'));
+      historyStale = true;
+      if (!closed) void loadHistory();
+      return;
+    }
     historyRetryErrors.set(id, error);
     if (!closed) {
       const retryFailure = historyRowOf(id)?.querySelector('.history-retry-error');
@@ -2615,7 +3983,7 @@ function clearHistory() {
     if (historyStale) void loadHistory();
     return;
   }
-  if (!controlsReady() || dialogConfirm.open || historyRetryingId !== null || generalInFlight > 0) return;
+  if (!controlsReady() || confirmPending > 0 || historyRetryingId !== null || generalInFlight > 0) return;
   const size = historyClear.getBoundingClientRect();
   historyClear.style.width = `${size.width}px`;
   historyClear.style.height = `${size.height}px`;
@@ -2739,8 +4107,15 @@ async function loadHistory() {
   const epoch = ++historyEpoch;
   historyFailure = '';
   let loaded = false;
+  // The buttons name the provider of the list on screen: until the new read
+  // lands, they may name one that is no longer chosen.
+  historyLoading += 1;
+  paintHistoryControls();
   try {
-    const next = await invoke(CMD.historyList, {});
+    const next = await invoke(CMD.historyList, {}).finally(() => {
+      historyLoading -= 1;
+      paintHistoryControls();
+    });
     if (epoch !== historyEpoch || closed) return;
     historyView = next && typeof next === 'object' ? next : null;
     loaded = true;
@@ -2795,6 +4170,8 @@ function renderHistory() {
       openHistoryRow(open, kept);
     }
   }
+  // Rows that were rebuilt take the help cards of their old retry buttons along.
+  sweepDynamicHelp();
   paintHistoryError();
   paintHistoryControls();
 }
@@ -2821,9 +4198,13 @@ function paintHistoryControls() {
       // The cover's own Undo belongs to the delete, not to the form: it stays
       // usable while the window is open, and the deadline is what ends it.
       if (button.classList.contains('history-overlay-undo')) continue;
+      // The «?» beside an unavailable retry is read, never acted on: it stays usable.
+      if (button.classList.contains('settings-help')) continue;
       if (button.classList.contains('history-copy')) button.disabled = !usable || !hasText;
-      else if (button.classList.contains('history-retry')) button.disabled = !usable || historyRetryingId !== null;
-      else button.disabled = !usable;
+      else if (button.classList.contains('history-retry')) {
+        button.disabled = !usable || historyRetryingId !== null || Boolean(historyView?.retryDisabledReason)
+          || retryStale() || Object.hasOwn(button.dataset, 'noProvider');
+      } else button.disabled = !usable;
     }
   }
 }
@@ -2866,7 +4247,7 @@ async function confirmHistoryLimitAfterLoad(next, current) {
 }
 
 async function confirmHistoryLimit(next, current) {
-  if (!controlsReady() || historyClearing !== null || dialogConfirm.open) return;
+  if (!controlsReady() || historyClearing !== null || confirmPending > 0) return;
   const entries = Array.isArray(historyView?.entries) ? historyView.entries.length : 0;
   if (entries <= next) {
     onGeneralChange();
@@ -2901,6 +4282,7 @@ function forgetHistory() {
   historyRetryErrors.clear();
   setError(historyError, '');
   clearChildren(historyList);
+  sweepDynamicHelp();
   historyList.hidden = true;
   historyEmpty.hidden = true;
 }
@@ -2969,7 +4351,7 @@ async function applyKeys() {
           } else {
             text = messageOf(error);
           }
-          const agreed = await askConfirm(msg('SettingsApplyConfirmTitle'), text, msg('SettingsApplyKeys'));
+          const agreed = await askConfirm(msg('SettingsApplyConfirmTitle'), text, msg('SettingsApplyKeys'), { alive: () => draftLive(draftId) });
           if (!agreed) {
             setStatus(msg('SettingsKeysApplyCanceled'));
             return false;
@@ -3076,6 +4458,17 @@ function forgetDraft() {
   setError(keysError, '');
   setError(hotkeyError, '');
   setText(hotkeyState, '');
+  // The cards, their typed and revealed keys and their drafts belong to the
+  // window that closed; the next open builds them from the shell again.
+  closeCombo();
+  clearConnectionCards();
+  // Every question about the draft that went away is answered no.
+  dropStaleConfirm();
+  connectionsDirtyReported = false;
+  providerDirty = false;
+  pendingProvider = null;
+  clearChildren(providerPicker);
+  clearChildren(providerSummary);
   forgetHistory();
   renderControls();
 }
@@ -3135,25 +4528,52 @@ async function resolveClose() {
   // Only a list that really differs from the saved one - or text the shell
   // never received - is worth a question. The native draft's own flag is not
   // asked about on its own: a revealed list that was merely viewed, or retyped
-  // as it is, is not a change.
-  if (view.keysChanged === true || unsent) {
-    const answer = await askUnsaved(closeReasonNow());
+  // as it is, is not a change. A connection card counts when it holds anything
+  // its applied connection does not.
+  const keysDirty = view.keysChanged === true || unsent;
+  // A check or a model list still running holds its card: the close waits for
+  // it, then decides on what the cards hold now.
+  await settleCardOperations();
+  if (!draftLive(draftId)) {
+    clearCloseIntent();
+    return false;
+  }
+  const dirtyCards = connections.filter(connectionDirty);
+  if (keysDirty || dirtyCards.length > 0) {
+    const answer = await askUnsaved(closeReasonNow(), dirtyCards.length > 0);
     if (answer === 'return') {
       clearCloseIntent();
       setStatus(closeReasonNow() === 'quit' ? msg('SettingsQuitCanceled') : msg('SettingsCloseCanceled'));
       return false;
     }
     if (answer === 'apply') {
-      if (!(await applyKeys())) {
+      if (keysDirty && !(await applyKeys())) {
         // A failed apply leaves the window and the request behind: nothing of
         // this intent may fire later on its own.
         clearCloseIntent();
         return false;
       }
+      // Each card in turn; the first refusal keeps the window up on that card.
+      for (const card of dirtyCards) {
+        if (!cardLive(card) || !connectionDirty(card)) continue;
+        if (!(await applyConnectionCard(card))) {
+          clearCloseIntent();
+          if (cardLive(card)) {
+            await switchSection('providers');
+            card.el.scrollIntoView({ block: 'nearest' });
+          }
+          setStatus(msg('SettingsProvidersApplyFailed'));
+          return false;
+        }
+      }
     } else {
       discard = true;
+      discardConnectionDrafts();
     }
   }
+  // The shell's own close asks about unapplied cards too: it hears that there
+  // are none left before the window is closed.
+  await reportConnectionsDirty();
   // A chord send or a terminal answer may have queued a re-read of the
   // non-secret view; it lands before the questions below, so the flags they ask
   // about are the newest ones the shell has and a late partial flag is not
@@ -3284,6 +4704,8 @@ async function quitThroughPage(acknowledgedPartial, attempt = 0) {
       if (error.code === 'UNSAVED_CHANGES') {
         // The shell still sees a draft this page does not: drop it, then ask
         // the question that the refusal was really about.
+        discardConnectionDrafts();
+        await reportConnectionsDirty();
         if (!(await closeDraft({ discard: true, forQuit: true }))) return false;
       }
       partialConsentedFor = null;
@@ -3323,6 +4745,12 @@ async function openLab() {
 /* Sections                                                                    */
 /* -------------------------------------------------------------------------- */
 
+/** The page's name for a section the shell asked for, or null. */
+function sectionNamed(name) {
+  const known = Object.hasOwn(LEGACY_SECTIONS, name) ? LEGACY_SECTIONS[name] : name;
+  return SECTIONS.includes(known) ? known : null;
+}
+
 async function switchSection(name, { focus = false } = {}) {
   if (!SECTIONS.includes(name)) return;
   // The card describes the section being left; it goes before anything of the
@@ -3348,7 +4776,12 @@ async function switchSection(name, { focus = false } = {}) {
     if (focus) tabs[name].focus();
     return;
   }
-  if (section === 'keys') invalidateReveal();
+  if (section === 'providers') {
+    invalidateReveal();
+    // A connection key typed or revealed here does not outlive the section.
+    closeCombo();
+    forgetConnectionSecrets();
+  }
   section = name;
   renderSection();
   // The history list is a read of the shell's store: it is fetched when its
@@ -3370,7 +4803,7 @@ async function openSettings() {
   if (pendingHistoryDelete !== null && performance.now() >= pendingHistoryDelete.deadline) commitPendingHistoryDelete();
   if (historyClearing !== null && performance.now() >= historyClearing.deadline) commitHistoryClear();
   if (historyView !== null) renderHistory();
-  const requested = wanted ?? (SECTIONS.includes(next.selectedSection) ? next.selectedSection : 'last');
+  const requested = wanted ?? sectionNamed(next.selectedSection) ?? 'last';
   const target = requested === 'last' ? section : requested;
   // "last" keeps the section on screen; anything else goes through the very
   // same switch the tabs use, so no keystroke is left behind on the way.
@@ -3388,7 +4821,7 @@ async function openSettings() {
 function onOpenRequest(event) {
   const payload = payloadOf(event);
   const wanted = payload && typeof payload === 'object' ? payload.section : null;
-  pendingSection = SECTIONS.includes(wanted) ? wanted : 'last';
+  pendingSection = sectionNamed(wanted) ?? 'last';
   void openSettings();
 }
 
@@ -3407,7 +4840,7 @@ function onCloseRequest(event) {
   // Only an actual quit may flush early: a close can be refused by the key
   // dialog, and an accepted normal close merely hides this retained document.
   if (reason === 'quit') flushPendingHistoryDelete();
-  if (dialogClose.open || dialogConfirm.open || closePending || busy) return;
+  if (dialogClose.open || confirmPending > 0 || closePending || busy) return;
   void closeFlow();
 }
 
@@ -3470,9 +4903,10 @@ function onHotkeyKey(event) {
 function disableForm(message) {
   formDisabled = true;
   const hotkeyWasHeld = hotkeyFieldHoldsKeyboard();
-  for (const node of [languageSelect, keyReveal, keyApply, keyClear, keyCheck, actionLab, hotkeyInput, deviceSelect, dictationPrimary, dictationSecondary, muteToggle, autostartToggle, historyLimit, historyClear]) {
+  for (const node of [languageSelect, keyReveal, keyApply, keyClear, keyCheck, actionLab, hotkeyInput, deviceSelect, dictationPrimary, dictationSecondary, muteToggle, autostartToggle, historyLimit, historyClear, providerPicker, connectionAdd]) {
     node.disabled = true;
   }
+  renderConnections();
   if (hotkeyWasHeld) signalHotkeyField(false);
   modePicker.querySelectorAll('input').forEach((input) => {
     input.disabled = true;
@@ -3562,22 +4996,7 @@ function openHelp(trigger, panel) {
 function wireHelp() {
   for (const trigger of document.querySelectorAll('.settings-help')) {
     const panel = el(trigger.getAttribute('aria-controls'));
-    if (!panel) continue;
-    trigger.addEventListener('pointerenter', () => openHelp(trigger, panel));
-    trigger.addEventListener('pointerleave', () => {
-      // A keyboard-focused trigger keeps its card: the focus ring is still on
-      // it, and Tab or the pointer will take the card away.
-      if (helpTrigger === trigger && !trigger.matches(':focus-visible')) closeHelp();
-    });
-    trigger.addEventListener('focus', () => {
-      // Focus opens the card only when the keyboard put it there: a mouse
-      // click focuses the trigger too, and that card must not outlive the
-      // hover that showed it.
-      if (trigger.matches(':focus-visible')) openHelp(trigger, panel);
-    });
-    trigger.addEventListener('blur', () => {
-      if (helpTrigger === trigger) closeHelp();
-    });
+    if (panel) wireHelpTrigger(trigger, panel);
   }
   // Escape closes the open card wherever the focus is; the next hover or Tab
   // focus is what may bring a card back.
@@ -3588,6 +5007,25 @@ function wireHelp() {
   // resizing the window moves it with its trigger.
   document.addEventListener('scroll', () => placeHelp(), { capture: true, passive: true });
   window.addEventListener('resize', () => placeHelp());
+}
+
+/** One trigger and its card: hover and keyboard focus show it, leaving hides it. */
+function wireHelpTrigger(trigger, panel) {
+  trigger.addEventListener('pointerenter', () => openHelp(trigger, panel));
+  trigger.addEventListener('pointerleave', () => {
+    // A keyboard-focused trigger keeps its card: the focus ring is still on
+    // it, and Tab or the pointer will take the card away.
+    if (helpTrigger === trigger && !trigger.matches(':focus-visible')) closeHelp();
+  });
+  trigger.addEventListener('focus', () => {
+    // Focus opens the card only when the keyboard put it there: a mouse
+    // click focuses the trigger too, and that card must not outlive the
+    // hover that showed it.
+    if (trigger.matches(':focus-visible')) openHelp(trigger, panel);
+  });
+  trigger.addEventListener('blur', () => {
+    if (helpTrigger === trigger) closeHelp();
+  });
 }
 
 function wire() {
@@ -3703,6 +5141,17 @@ function wire() {
     onGeneralChange();
   });
 
+  // The provider is a general setting: one pick is one change, applied at once.
+  providerPicker.addEventListener('change', () => {
+    if (view === null || closed || busy) return;
+    providerDirty = true;
+    pendingProvider = providerPicker.value;
+    renderProvider();
+    onGeneralChange();
+  });
+  configureProvider.addEventListener('click', () => void configureChosenProvider());
+  connectionAdd.addEventListener('click', () => addConnection());
+
   keyReveal.addEventListener('click', () => void revealKeys());
   keyApply.addEventListener('click', () => void applyKeys());
   keyClear.addEventListener('click', () => clearKeys());
@@ -3741,6 +5190,7 @@ function wire() {
     editEpoch += 1;
     acceptedEpoch = -1;
     keysText.value = '';
+    for (const card of connections) wipeConnectionSecrets(card);
     // A delete inside its undo window is settled here: the page is going away,
     // and no promise may outlive it. The recording's player goes with it.
     flushPendingHistoryDelete();

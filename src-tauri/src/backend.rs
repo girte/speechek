@@ -2,8 +2,8 @@
 //!
 //! One Axum service owns the exclusively bound ephemeral loopback socket this
 //! process reserved. It hands the fifteen `public/` files to the overlay, lab
-//! and settings windows from memory and proxies transcription to Gemini
-//! through [`crate::provider`] and [`crate::live`].
+//! and settings windows from memory and proxies transcription to Gemini and
+//! to applied OpenAI-compatible connections.
 //!
 //! Four properties outrank the rest:
 //!
@@ -44,9 +44,11 @@ use tokio::sync::{oneshot, Semaphore};
 
 use crate::i18n::{render, Language, MessageId, UiError, UiMessage};
 use crate::live;
+use crate::openai::{self, Stage, TransportError};
 use crate::provider::Provider;
-use crate::secrets::SecretKey;
-use crate::settings::{RuntimeSnapshot, SharedRuntime};
+use crate::secrets::{Connection, SecretKey};
+use crate::settings::{ProviderRef, RuntimeSnapshot, SharedRuntime};
+use crate::{RecognitionMethod, RecognitionSessions};
 #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
 use crate::diagnostics::{ContentFormat, ContentKind, Diagnostics, Owner, Outcome, RendererReport, ReportAdmission, RequestTrace, Route, SessionKey, RENDERER_CONTENT_MAX_BYTES, RENDERER_REPORT_MAX_BYTES};
 
@@ -79,6 +81,7 @@ const MAX_AUDIO_BYTES: u32 =
 /// Header/container room; the duration check speaks before this cap does.
 const MAX_UPLOAD_BYTES: u64 = MAX_AUDIO_BYTES as u64 + 64 * 1024;
 const MAX_CONCURRENT_BATCH: usize = 2;
+const MAX_CONCURRENT_CONNECTIONS: usize = 4;
 
 /// Message size cap for `/api/live`: one message may not exceed 2 MiB.
 const MAX_WS_PAYLOAD: usize = 1 << 21;
@@ -134,14 +137,13 @@ impl std::error::Error for ApiError {}
 /// would insert `[redacted]` between every single character.
 pub fn redact(message: &str, keys: &[Arc<SecretKey>]) -> String {
     let mut safe = message.to_string();
-    redact_string(&mut safe, keys);
+    redact_string(&mut safe, keys.iter().map(|key| key.as_str()));
     safe
 }
 
 /// Replaces every configured key inside one string, in place.
-fn redact_string(text: &mut String, keys: &[Arc<SecretKey>]) {
+pub(crate) fn redact_string<'a>(text: &mut String, keys: impl Iterator<Item = &'a str>) {
     for key in keys {
-        let key = key.as_str();
         if key.is_empty() || !text.contains(key) {
             continue;
         }
@@ -150,67 +152,44 @@ fn redact_string(text: &mut String, keys: &[Arc<SecretKey>]) {
 }
 
 #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
-pub(crate) use crate::diagnostics::redaction::{diagnostic_json, diagnostic_redact_value, diagnostic_text};
-
-/// Keep undecodable bytes intact, redacting their valid UTF-8 spans before
-/// producers encode the evidence as base64. A secret is itself valid UTF-8 and
-/// therefore cannot straddle an invalid byte. No copy is retained when clean.
-#[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
-pub(crate) fn diagnostic_bytes<'a>(input: &'a [u8], keys: &[Arc<SecretKey>]) -> std::borrow::Cow<'a, [u8]> {
-    let mut output: Option<Vec<u8>> = None;
-    let mut at = 0;
-    while at < input.len() {
-        let (valid, invalid) = match std::str::from_utf8(&input[at..]) {
-            Ok(text) => (text, 0),
-            Err(error) => (
-                std::str::from_utf8(&input[at..at + error.valid_up_to()]).expect("validated UTF-8 prefix"),
-                error.error_len().unwrap_or(input.len() - at - error.valid_up_to()),
-            ),
-        };
-        let safe = crate::diagnostics::redaction::diagnostic_fragment(valid, keys);
-        if safe.as_bytes() != valid.as_bytes() {
-            let bytes = output.get_or_insert_with(|| {
-                let mut bytes = Vec::with_capacity(input.len());
-                bytes.extend_from_slice(&input[..at]);
-                bytes
-            });
-            bytes.extend_from_slice(safe.as_bytes());
-        } else if let Some(bytes) = output.as_mut() {
-            bytes.extend_from_slice(valid.as_bytes());
-        }
-        at += valid.len();
-        if let Some(bytes) = output.as_mut() {
-            bytes.extend_from_slice(&input[at..at + invalid]);
-        }
-        at += invalid;
-    }
-    output.map_or(std::borrow::Cow::Borrowed(input), std::borrow::Cow::Owned)
-}
+pub(crate) use crate::diagnostics::redaction::{diagnostic_json, diagnostic_text};
 
 /// Redacts one descriptor in place: every string argument, however deeply nested
 /// behind a nested `UiMessage`, is cleaned against the same ring the message's
 /// own HTTP or WebSocket boundary selected. Numbers and identifiers are left
 /// alone, and the keys stay borrowed handles rather than copies of a secret.
 pub fn redact_ui(ui: &mut UiMessage, keys: &[Arc<SecretKey>]) {
-    let Some(args) = ui.args.as_mut() else {
-        return;
-    };
-    for value in args.values_mut() {
-        redact_value(value, keys);
+    redact_ui_with(ui, keys.iter().map(|key| key.as_str()));
+}
+
+pub(crate) fn snapshot_keys(snapshot: &RuntimeSnapshot) -> impl Iterator<Item = &str> + Clone {
+    snapshot.keys.keys().iter().map(|key| key.as_str())
+        .chain(snapshot.connections.iter().map(|conn| conn.key.as_str()))
+}
+
+pub(crate) fn redact_snapshot_ui(ui: &mut UiMessage, snapshot: &RuntimeSnapshot) {
+    redact_ui_with(ui, snapshot_keys(snapshot));
+}
+
+fn redact_ui_with<'a>(ui: &mut UiMessage, keys: impl Iterator<Item = &'a str> + Clone) {
+    if let Some(args) = ui.args.as_mut() {
+        for value in args.values_mut() {
+            redact_value(value, keys.clone());
+        }
     }
 }
 
-fn redact_value(value: &mut Value, keys: &[Arc<SecretKey>]) {
+pub(crate) fn redact_value<'a>(value: &mut Value, keys: impl Iterator<Item = &'a str> + Clone) {
     match value {
         Value::String(text) => redact_string(text, keys),
         Value::Array(items) => {
             for item in items {
-                redact_value(item, keys);
+                redact_value(item, keys.clone());
             }
         }
         Value::Object(map) => {
             for nested in map.values_mut() {
-                redact_value(nested, keys);
+                redact_value(nested, keys.clone());
             }
         }
         _ => {}
@@ -220,9 +199,10 @@ fn redact_value(value: &mut Value, keys: &[Arc<SecretKey>]) {
 /// Redacts both halves of one outgoing failure against `keys`, the ring the
 /// request selected: the English diagnostic and the descriptor, argument by
 /// argument. A newer ring is never consulted here.
-fn redact_api_error(error: &mut ApiError, keys: &[Arc<SecretKey>]) {
-    redact_string(&mut error.message, keys);
-    redact_ui(&mut error.ui, keys);
+pub(crate) fn redact_api_error(error: &mut ApiError, snapshot: &RuntimeSnapshot, request_key: Option<&str>) {
+    let keys = snapshot_keys(snapshot).chain(request_key);
+    redact_string(&mut error.message, keys.clone());
+    redact_ui_with(&mut error.ui, keys);
 }
 
 /// The response boundary retains the selected request revision even if Save or
@@ -233,14 +213,14 @@ fn request_error_response(
     runtime: &SharedRuntime,
 ) -> Response {
     let current;
-    let keys = match selected {
-        Some(request) => request.keys(),
+    let snapshot = match selected {
+        Some(request) => &request.snapshot,
         None => {
             current = runtime.snapshot();
-            current.keys.keys()
+            &current
         }
     };
-    redact_api_error(&mut error, keys);
+    redact_api_error(&mut error, snapshot, None);
     api_error_response(error)
 }
 
@@ -273,6 +253,67 @@ fn mode_mismatch_error() -> ApiError {
     ApiError::new(409, "MODE_MISMATCH", UiMessage::new(MessageId::ModeMismatch))
 }
 
+fn provider_unavailable_error() -> ApiError {
+    ApiError::new(503, "PROVIDER_UNAVAILABLE", UiMessage::new(MessageId::ProviderUnavailable))
+}
+
+pub(crate) fn upstream_error(error: TransportError, name: &str, language_sent: bool) -> ApiError {
+    let (code, message) = match error {
+        TransportError::Key => ("UPSTREAM_KEY", MessageId::UpstreamConnectionKey),
+        TransportError::Access => ("UPSTREAM_ACCESS", MessageId::UpstreamConnectionAccess),
+        TransportError::NotFound => ("UPSTREAM_NOT_FOUND", MessageId::UpstreamConnectionNotFound),
+        TransportError::Rejected => ("UPSTREAM_REJECTED", if language_sent {
+            MessageId::UpstreamConnectionRejectedLanguage
+        } else {
+            MessageId::UpstreamConnectionRejected
+        }),
+        TransportError::TooLarge => ("UPSTREAM_TOO_LARGE", MessageId::UpstreamConnectionTooLarge),
+        TransportError::Limit => ("UPSTREAM_LIMIT", MessageId::UpstreamConnectionLimit),
+        TransportError::Redirect => ("UPSTREAM_REDIRECT", MessageId::UpstreamConnectionRedirect),
+        TransportError::Unavailable => ("UPSTREAM_UNAVAILABLE", MessageId::UpstreamConnectionUnavailable),
+        TransportError::BadResponse => ("UPSTREAM_BAD_RESPONSE", MessageId::UpstreamConnectionBadResponse),
+        TransportError::Cancelled => return stale_session_error(),
+    };
+    ApiError::new(502, code, UiMessage::new(message).with_arg("name", json!(name)))
+}
+
+fn server_busy_error() -> ApiError {
+    ApiError::new(429, "SERVER_BUSY", UiMessage::new(MessageId::ServerBusy))
+}
+
+/// Shared by the HTTP routes and native history retry. A clone shares the
+/// same client pool, origin locks and limit, not a second set of any of them.
+#[derive(Clone)]
+pub(crate) struct OpenAiRuntime {
+    pub(crate) client: reqwest::Client,
+    pub(crate) locks: openai::OriginLocks,
+    permits: Arc<Semaphore>,
+}
+
+impl OpenAiRuntime {
+    pub(crate) fn new() -> Self {
+        Self {
+            client: openai::client(),
+            locks: openai::OriginLocks::default(),
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
+        }
+    }
+
+    pub(crate) fn try_admit(&self) -> Result<tokio::sync::SemaphorePermit<'_>, ApiError> {
+        self.permits.try_acquire().map_err(|_| server_busy_error())
+    }
+}
+
+#[derive(Clone, serde::Serialize)]
+pub(crate) struct TranscribeProgress {
+    pub(crate) generation: u64,
+    stage: &'static str,
+    done: usize,
+    total: usize,
+}
+
+pub(crate) type ProgressEmitter = Box<dyn Fn(TranscribeProgress) + Send + Sync>;
+
 /* -------------------------------------------------------------------------- */
 /* State                                                                      */
 /* -------------------------------------------------------------------------- */
@@ -284,6 +325,9 @@ fn mode_mismatch_error() -> ApiError {
 struct AppState {
     runtime: Arc<SharedRuntime>,
     provider: Arc<Provider>,
+    openai: OpenAiRuntime,
+    recognition: Arc<RecognitionSessions>,
+    emit_progress: ProgressEmitter,
     #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
     diagnostics: Arc<Diagnostics>,
     /// Two concurrent batch transcriptions, mirroring `MAX_CONCURRENT_BATCH`.
@@ -312,10 +356,13 @@ impl Backend {
     /// immediately afterwards. The single bound socket is the reservation's, so
     /// the operating system assigned the port before any window existed and
     /// nothing can take it between that decision and the accept loop.
-    pub fn start(
+    pub(crate) fn start(
         reservation: ReservedListener,
         runtime: Arc<SharedRuntime>,
         provider: Arc<Provider>,
+        openai: OpenAiRuntime,
+        recognition: Arc<RecognitionSessions>,
+        emit_progress: ProgressEmitter,
         #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
         diagnostics: Arc<Diagnostics>,
     ) -> Result<Self, UiError> {
@@ -324,6 +371,9 @@ impl Backend {
         let state = Arc::new(AppState {
             runtime,
             provider,
+            openai,
+            recognition,
+            emit_progress,
             #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
             diagnostics,
             batches: Arc::new(Semaphore::new(MAX_CONCURRENT_BATCH)),
@@ -513,6 +563,9 @@ pub(crate) fn diagnostic_test_router(
     router(Arc::new(AppState {
         runtime,
         provider,
+        openai: OpenAiRuntime::new(),
+        recognition: Arc::default(),
+        emit_progress: Box::new(|_| {}),
         diagnostics,
         batches: Arc::new(Semaphore::new(MAX_CONCURRENT_BATCH)),
         allowed_origins: loopback_origins(port),
@@ -525,7 +578,7 @@ fn diagnostic_trace(
     uri: &Uri,
     session: Option<u64>,
     route: Route,
-    ring: &[Arc<SecretKey>],
+    snapshot: &RuntimeSnapshot,
 ) -> Option<RequestTrace> {
     let mut key = None;
     for pair in uri.query()?.split('&') {
@@ -543,17 +596,8 @@ fn diagnostic_trace(
         return None;
     }
     let handle = state.diagnostics.lookup(key)?;
-    handle.remember_keys(ring);
+    handle.remember_snapshot(snapshot);
     handle.request(route)
-}
-
-/// Which audio route is asking; decides what a session tag has to match.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AudioRoute {
-    /// `POST /api/transcribe?mode=smart|verbatim`.
-    Batch,
-    /// `GET /api/live`, the WebSocket upgrade.
-    Live,
 }
 
 /// The one revision a request is served with, plus the tag that chose it.
@@ -584,7 +628,6 @@ impl RequestSnapshot {
 /// to newer settings.
 fn select_request_snapshot(
     state: &AppState,
-    route: AudioRoute,
     uri: &Uri,
 ) -> Result<RequestSnapshot, ApiError> {
     let Some(generation) = query_session(uri.query())? else {
@@ -596,11 +639,6 @@ fn select_request_snapshot(
     let Some(snapshot) = state.runtime.resolve(Some(generation)) else {
         return Err(stale_session_error());
     };
-    // The Live socket and a batch recording are two different dictations, so a
-    // tag may only ask for the one that was actually pinned.
-    if route == AudioRoute::Live && snapshot.settings.mode != LIVE_MODE {
-        return Err(mode_mismatch_error());
-    }
     Ok(RequestSnapshot {
         snapshot,
         session: Some(generation),
@@ -697,6 +735,8 @@ async fn handle(
                 "mode": snapshot.settings.mode.as_str(),
                 "language": snapshot.settings.language,
                 "revision": snapshot.revision,
+                "provider": snapshot.settings.provider,
+                "providers": public_providers(&snapshot),
             }),
         ));
     }
@@ -715,11 +755,16 @@ async fn handle(
 
         // The upgrade request and the Origin are settled, so a session tag may now
         // pick the revision this socket is bound to.
-        let request = select_request_snapshot(state, AudioRoute::Live, uri)?;
+        let request = select_request_snapshot(state, uri)?;
         // Recorded before the remaining answers: every error from here on is
         // redacted against the ring this socket would have used.
         *selected = Some(request.clone());
 
+        if request.session.is_some() && (request.snapshot.settings.provider != "gemini"
+            || request.snapshot.settings.mode != LIVE_MODE)
+        {
+            return Err(mode_mismatch_error());
+        }
         if request.snapshot.keys.is_empty() {
             return Err(missing_key_error());
         }
@@ -749,20 +794,14 @@ async fn handle(
                 .ok_or_else(missing_key_error)?,
         };
         let provider = Arc::clone(&state.provider);
-        let ring = Arc::clone(&request.snapshot.keys);
-        // The vocabulary of the revision this socket is bound to: a dictation
-        // keeps the terms it started with, like its keys and its mode.
-        let vocabulary = Arc::clone(&request.snapshot.settings.custom_vocabulary);
-        // The dictation-language hints of the same revision: a dictation keeps
-        // the languages it started with.
-        let languages = Arc::clone(&request.snapshot.settings.dictation_languages);
         #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
-        let trace = diagnostic_trace(state, uri, request.session, Route::Live, request.keys());
+        let trace = diagnostic_trace(state, uri, request.session, Route::Live, &request.snapshot);
+        let snapshot = request.snapshot;
         return Ok(upgrade
             .max_message_size(MAX_WS_PAYLOAD)
             .on_upgrade(move |socket| async move {
                 live::serve(
-                    socket, provider, key, ring, vocabulary, languages,
+                    socket, provider, key, snapshot,
                     #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
                     trace,
                 ).await;
@@ -853,7 +892,7 @@ async fn handle_diagnostic_report(
     }
     if let Some(handle) = state.diagnostics.lookup(report.key()) {
         let current = state.runtime.snapshot();
-        handle.remember_keys(current.keys.keys());
+        handle.remember_snapshot(&current);
         handle.redact_renderer_content(&mut report);
     }
     match state.diagnostics.admit_renderer_report(report) {
@@ -869,6 +908,90 @@ async fn handle_diagnostic_report(
 /* -------------------------------------------------------------------------- */
 /* POST /api/transcribe                                                       */
 /* -------------------------------------------------------------------------- */
+
+fn public_providers(snapshot: &RuntimeSnapshot) -> Vec<Value> {
+    let mut providers = Vec::with_capacity(1 + snapshot.connections.len());
+    providers.push(json!({
+        "id": "gemini", "kind": "gemini", "name": "Gemini", "available": !snapshot.keys.is_empty(),
+    }));
+    for connection in snapshot.connections.iter() {
+        let mut provider = connection_descriptor(connection, snapshot);
+        let mut model = connection.model.clone();
+        redact_string(&mut model, snapshot_keys(snapshot));
+        provider["available"] = Value::Bool(true);
+        provider["model"] = Value::String(model);
+        if connection.cleanup.enabled {
+            let mut model = connection.cleanup.model.clone();
+            redact_string(&mut model, snapshot_keys(snapshot));
+            provider["cleanupModel"] = Value::String(model);
+        }
+        providers.push(provider);
+    }
+    providers
+}
+
+pub(crate) fn connection_descriptor(connection: &Connection, snapshot: &RuntimeSnapshot) -> Value {
+    let mut name = connection.name.clone();
+    redact_string(&mut name, snapshot_keys(snapshot));
+    Value::Object(serde_json::Map::from_iter([
+        ("id".into(), Value::String(format!("conn:{}", connection.id))),
+        ("kind".into(), Value::String("openai".into())),
+        ("name".into(), Value::String(name)),
+        ("cleanup".into(), Value::Bool(connection.cleanup.enabled)),
+    ]))
+}
+
+/// Resolves only against the revision already selected for this request. A lab
+/// request selects its own provider; a tagged request cannot change provider.
+enum BatchTarget<'a> {
+    Gemini(&'static str),
+    Connection(&'a Connection),
+}
+
+fn batch_target<'a>(request: &'a RequestSnapshot, uri: &Uri) -> Result<BatchTarget<'a>, ApiError> {
+    let snapshot = &request.snapshot;
+    let mode = query_arg(uri.query(), "mode");
+    let provider = query_arg(uri.query(), "provider");
+    if mode.is_some() && provider.is_some() {
+        return Err(ApiError::new(400, "INVALID_MODE", UiMessage::new(MessageId::ProviderBatchArguments)));
+    }
+    if request.session.is_some() {
+        if provider.as_ref().is_some_and(|id| id != &snapshot.settings.provider) {
+            return Err(ApiError::new(409, "PROVIDER_MISMATCH", UiMessage::new(MessageId::ProviderMismatch)));
+        }
+        match snapshot.selected_provider() {
+            ProviderRef::Connection(connection) if mode.is_none() => return Ok(BatchTarget::Connection(connection)),
+            ProviderRef::Gemini => {}
+            _ if mode.is_some() => return Err(mode_mismatch_error()),
+            ProviderRef::Unavailable => return Err(provider_unavailable_error()),
+            ProviderRef::Connection(_) => unreachable!("a Gemini mode was already rejected"),
+        }
+    } else if let Some(id) = provider.as_deref().filter(|id| *id != "gemini") {
+        if let Some(connection) = snapshot.connection(id) {
+            return Ok(BatchTarget::Connection(connection));
+        }
+        return Err(if id == snapshot.settings.provider {
+            provider_unavailable_error()
+        } else {
+            ApiError::new(400, "UNKNOWN_PROVIDER", UiMessage::new(MessageId::ProviderUnknown))
+        });
+    }
+
+    if snapshot.keys.is_empty() && provider.is_none() {
+        return Err(missing_key_error());
+    }
+    // Legacy callers may omit mode and get Smart; an explicit Gemini provider
+    // without a mode is not one of those calls.
+    let mode = match (provider, mode.as_deref()) {
+        (None, None | Some("smart")) => "smart",
+        (None, Some("verbatim")) => "verbatim",
+        _ => return Err(ApiError::new(400, "INVALID_MODE", UiMessage::new(MessageId::InvalidBatchMode))),
+    };
+    if request.session.is_some() && !batch_mode_allowed(&snapshot.settings.mode, mode) {
+        return Err(mode_mismatch_error());
+    }
+    Ok(BatchTarget::Gemini(mode))
+}
 
 fn batch_mode_allowed(pinned: &str, requested: &str) -> bool {
     requested == pinned || (pinned == LIVE_MODE && requested == "smart")
@@ -889,28 +1012,17 @@ async fn handle_transcribe(
     // recording is served from. The choice is recorded before anything else can
     // fail, so every later error is redacted against the ring this request would
     // have used.
-    let request = select_request_snapshot(state, AudioRoute::Batch, uri)?;
+    let request = select_request_snapshot(state, uri)?;
     *selected = Some(request.clone());
-
-    if request.snapshot.keys.is_empty() {
-        return Err(missing_key_error());
-    }
-
-    let mode = query_mode(uri.query()).unwrap_or_else(|| "smart".to_string());
-    if mode != "smart" && mode != "verbatim" {
-        return Err(ApiError::new(
-            400,
-            "INVALID_MODE",
-            UiMessage::new(MessageId::InvalidBatchMode),
-        ));
-    }
-    // A tagged recording belongs to the dictation that pinned it: asking for a
-    // mode those settings do not have is a 409, never a licence to transcribe
-    // with whichever settings are current. The one exception is a Live
-    // dictation falling back to Smart for its whole recording.
-    if request.session.is_some() && !batch_mode_allowed(&request.snapshot.settings.mode, &mode) {
-        return Err(mode_mismatch_error());
-    }
+    let target = batch_target(&request, uri)?;
+    let cancel = match target {
+        BatchTarget::Connection(_) => Some(match request.session {
+            Some(generation) => state.recognition.cancel_token_for(generation)
+                .ok_or_else(stale_session_error)?,
+            None => state.recognition.lab_token(),
+        }),
+        BatchTarget::Gemini(_) => None,
+    };
 
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -930,8 +1042,17 @@ async fn handle_transcribe(
         ));
     }
 
-    let bytes = read_body_capped(body, headers).await?;
-    let duration = parse_wav(&bytes)?;
+    let bytes = if let Some(cancel) = &cancel {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(stale_session_error()),
+            body = read_body_capped(body, headers) => body?,
+        }
+    } else {
+        read_body_capped(body, headers).await?
+    };
+    let pcm = parse_wav(&bytes)?;
+    let duration = pcm.len() as f64 / (SAMPLE_RATE * BYTES_PER_SAMPLE) as f64;
     if duration > MAX_RECORDING_SECONDS as f64 + 0.5 {
         return Err(ApiError::new(
             413,
@@ -942,18 +1063,16 @@ async fn handle_transcribe(
         ));
     }
 
-    // Admission before key selection, exactly like the rejected-request rule: a
-    // busy server must not consume a turn of the rotation.
-    let _permit = match Arc::clone(&state.batches).try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            return Err(ApiError::new(
-                429,
-                "SERVER_BUSY",
-                UiMessage::new(MessageId::ServerBusy),
-            ))
-        }
+    let mode = match target {
+        BatchTarget::Connection(connection) => return handle_connection(
+            state, &request, connection, pcm, cancel.expect("connection cancellation"),
+            #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
+            (uri, bytes.len() as u64, duration),
+        ).await,
+        BatchTarget::Gemini(mode) => mode,
     };
+    // A busy server must not consume a turn of the Gemini key rotation.
+    let _permit = state.batches.try_acquire().map_err(|_| server_busy_error())?;
 
     // One key per recording: upload, transcription interaction and delete all run
     // on this same key. A tagged recording takes it from the ring its dictation
@@ -976,14 +1095,14 @@ async fn handle_transcribe(
     let trace = diagnostic_trace(
         state, uri, request.session,
         if mode == "smart" { Route::Smart } else { Route::Verbatim },
-        request.keys(),
+        &request.snapshot,
     );
     #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
     if let Some(trace) = &trace {
         trace.batch_audio(bytes.len() as u64, Duration::from_secs_f64(duration));
     }
     let result = state.provider.transcribe(
-        &key, request.keys(), &mode, &request.snapshot.settings.custom_vocabulary,
+        &key, request.keys(), mode, &request.snapshot.settings.custom_vocabulary,
         &request.snapshot.settings.dictation_languages, bytes,
         #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
         trace.clone(),
@@ -1002,8 +1121,98 @@ async fn handle_transcribe(
         }
         trace.finish(if result.is_ok() { Outcome::Success } else { Outcome::Error });
     }
-    let text = result?;
+    let mut text = result?;
+    if let Some(generation) = request.session {
+        state.recognition.note_result(generation, RecognitionMethod::GeminiBatch(mode));
+    }
+    redact_string(&mut text, snapshot_keys(&request.snapshot));
     Ok(json_response(StatusCode::OK, json!({ "text": text })))
+}
+
+async fn handle_connection(
+    state: &AppState,
+    request: &RequestSnapshot,
+    connection: &Connection,
+    pcm: &[u8],
+    cancel: openai::CancelToken,
+    #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
+    (uri, wav_bytes, duration): (&Uri, u64, f64),
+) -> Result<Response, ApiError> {
+    let _permit = state.openai.try_admit()?;
+    let params = connection.recognize_params();
+    #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
+    let trace = diagnostic_trace(state, uri, request.session, Route::OpenAi, &request.snapshot);
+    #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
+    if let Some(trace) = &trace {
+        trace.batch_audio(wav_bytes, Duration::from_secs_f64(duration));
+        let origin = connection.transcription_url.origin();
+        trace.content(ContentKind::ProviderRequest, ContentFormat::Json, json!({
+            "origin": { "scheme": origin.scheme, "host": origin.host, "port": origin.port },
+        }).to_string());
+    }
+    let progress = |stage, done, total| {
+        if let Some(generation) = request.session {
+            if !cancel.is_cancelled() && state.runtime.resolve(Some(generation)).is_some()
+                && (stage == Stage::Cleanup || total > 1)
+            {
+                (state.emit_progress)(TranscribeProgress {
+                    generation,
+                    stage: match stage { Stage::Fragment => "fragment", Stage::Cleanup => "cleanup" },
+                    done,
+                    total,
+                });
+            }
+        }
+    };
+    let result = openai::recognize(
+        &state.openai.client, &state.openai.locks, &params, pcm, &cancel, &progress,
+    ).await;
+    let mut result = match result {
+        Ok(result) => result,
+        Err(category) => {
+            let error = upstream_error(category, &connection.name, params.language.is_some());
+            #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
+            if let Some(trace) = &trace {
+                trace.content(ContentKind::TransportError, ContentFormat::Json, json!({
+                    "code": error.code, "ui": error.ui,
+                }).to_string());
+                trace.finish(if category == TransportError::Cancelled { Outcome::Cancelled } else { Outcome::Error });
+            }
+            return Err(error);
+        }
+    };
+    if cancel.is_cancelled() || request.session.is_some_and(|generation| {
+        !state.recognition.note_result(generation, RecognitionMethod::OpenAi {
+            cleanup_applied: result.raw.is_some() && result.cleanup_error.is_none(),
+            cleanup_failed: result.cleanup_error.is_some(),
+        })
+    }) {
+        #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
+        if let Some(trace) = &trace {
+            trace.finish(Outcome::Cancelled);
+        }
+        return Err(stale_session_error());
+    }
+    let keys = snapshot_keys(&request.snapshot);
+    redact_string(&mut result.text, keys.clone());
+    let mut body = serde_json::Map::new();
+    body.insert("text".into(), Value::String(result.text));
+    if let Some(mut raw) = result.raw {
+        redact_string(&mut raw, keys);
+        body.insert("raw".into(), Value::String(raw));
+    }
+    if let Some(category) = result.cleanup_error {
+        let mut error = upstream_error(category, &connection.name, false);
+        redact_api_error(&mut error, &request.snapshot, None);
+        body.insert("cleanupError".into(), json!({"code": error.code, "message": error.message, "ui": error.ui}));
+    }
+    let body = Value::Object(body);
+    #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
+    if let Some(trace) = &trace {
+        trace.content(ContentKind::ProviderResponse, ContentFormat::Json, body.to_string());
+        trace.finish(Outcome::Success);
+    }
+    Ok(json_response(StatusCode::OK, body))
 }
 
 /// Reads the request body, refusing anything above the upload cap.
@@ -1052,9 +1261,9 @@ async fn read_body_capped(body: Body, headers: &HeaderMap) -> Result<Vec<u8>, Ap
 }
 
 /// Accepts only the format the browser promised to send: RIFF/WAVE, PCM16,
-/// 16 kHz, mono. Returns the recording length in seconds.
-fn parse_wav(bytes: &[u8]) -> Result<f64, ApiError> {
-    if bytes.len() < 44 || read_ascii(bytes, 0, 4) != "RIFF" || read_ascii(bytes, 8, 4) != "WAVE" {
+/// 16 kHz, mono. Borrows the raw PCM data, excluding any RIFF metadata.
+fn parse_wav(bytes: &[u8]) -> Result<&[u8], ApiError> {
+    if bytes.len() < 44 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err(ApiError::new(
             400,
             "INVALID_WAV",
@@ -1067,21 +1276,21 @@ fn parse_wav(bytes: &[u8]) -> Result<f64, ApiError> {
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
     let mut bits_per_sample = 0u16;
-    let mut pcm_bytes: Option<usize> = None;
+    let mut pcm = None;
 
     while offset + 8 <= bytes.len() {
-        let id = read_ascii(bytes, offset, 4);
+        let id = &bytes[offset..offset + 4];
         let size = read_u32_le(bytes, offset + 4) as usize;
         let data_start = offset + 8;
         let available = size.min(bytes.len().saturating_sub(data_start));
 
-        if id == "fmt " && available >= 16 {
+        if id == b"fmt " && available >= 16 {
             audio_format = read_u16_le(bytes, data_start);
             channels = read_u16_le(bytes, data_start + 2);
             sample_rate = read_u32_le(bytes, data_start + 4);
             bits_per_sample = read_u16_le(bytes, data_start + 14);
-        } else if id == "data" && pcm_bytes.is_none() {
-            pcm_bytes = Some(available);
+        } else if id == b"data" && pcm.is_none() {
+            pcm = Some(&bytes[data_start..data_start + available]);
         }
 
         offset = data_start + available + (size % 2); // chunks are word aligned
@@ -1107,22 +1316,9 @@ fn parse_wav(bytes: &[u8]) -> Result<f64, ApiError> {
                 .with_arg("gotBits", json!(bits_per_sample)),
         ));
     }
-    match pcm_bytes {
-        None | Some(0) => Err(ApiError::new(
-            400,
-            "INVALID_WAV",
-            UiMessage::new(MessageId::WavNoSamples),
-        )),
-        Some(pcm_bytes) => {
-            Ok(pcm_bytes as f64 / (SAMPLE_RATE * (CHANNELS as u32) * BYTES_PER_SAMPLE) as f64)
-        }
-    }
-}
-
-fn read_ascii(bytes: &[u8], offset: usize, length: usize) -> String {
-    (0..length)
-        .map(|index| char::from(bytes.get(offset + index).copied().unwrap_or(0)))
-        .collect()
+    pcm.filter(|pcm| !pcm.is_empty()).ok_or_else(|| ApiError::new(
+        400, "INVALID_WAV", UiMessage::new(MessageId::WavNoSamples),
+    ))
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
@@ -1403,15 +1599,14 @@ fn upgrade_requested(headers: &HeaderMap) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
 }
 
-/// `mode` from the query string, first occurrence wins, mirroring
-/// `URLSearchParams.get`, which never fails on a malformed escape.
-fn query_mode(query: Option<&str>) -> Option<String> {
+/// First occurrence wins, like `URLSearchParams.get`, which accepts malformed escapes.
+fn query_arg(query: Option<&str>, argument: &str) -> Option<String> {
     for pair in query?.split('&') {
         let (name, value) = match pair.split_once('=') {
             Some((name, value)) => (name, value),
             None => (pair, ""),
         };
-        if percent_decode(name, false).as_deref() == Some("mode") {
+        if percent_decode(name, false).as_deref() == Some(argument) {
             return Some(percent_decode(value, false).unwrap_or_default());
         }
     }
@@ -1553,6 +1748,7 @@ mod tests {
             settings: crate::settings::Settings {
                 hotkey: "F2".to_owned(),
                 mode: "smart".to_owned(),
+                provider: "gemini".to_owned(),
                 mute_during_recording: false,
                 input_device: None,
                 language,
@@ -1561,8 +1757,323 @@ mod tests {
                 history_limit: crate::settings::DEFAULT_HISTORY_LIMIT,
             },
             keys: Arc::new(keys),
+            connections: Arc::default(),
             revision,
         })
+    }
+
+    fn test_state(runtime: Arc<SharedRuntime>, provider: Provider, port: u16) -> AppState {
+        AppState {
+            runtime,
+            provider: Arc::new(provider),
+            openai: OpenAiRuntime::new(),
+            recognition: Arc::default(),
+            emit_progress: Box::new(|_| {}),
+            #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
+            diagnostics: Diagnostics::disabled(),
+            batches: Arc::new(Semaphore::new(MAX_CONCURRENT_BATCH)),
+            allowed_origins: loopback_origins(port),
+        }
+    }
+
+    const TEST_CONNECTION: &str = "conn:123456abcdef";
+    const CONNECTION_KEY: &str = "synthetic-openai-key";
+
+    fn connection(base: &str) -> Connection {
+        Connection {
+            id: "123456abcdef".to_owned(),
+            name: "Fixture".to_owned(),
+            transcription_url: openai::Endpoint::parse(&format!("{base}/audio/transcriptions?synthetic=private-path")).unwrap(),
+            models_url: None,
+            key: SecretKey::new(CONNECTION_KEY.to_owned()),
+            model: "fixture-whisper".to_owned(),
+            language: None,
+            prompt: "private-prompt".to_owned(),
+            max_fragment_seconds: None,
+            cleanup: crate::secrets::CleanupConfig {
+                enabled: false,
+                chat_url: Some(openai::Endpoint::parse(&format!("{base}/chat/completions")).unwrap()),
+                model: "fixture-chat".to_owned(),
+                instruction: "private-instruction".to_owned(),
+            },
+        }
+    }
+
+    fn configured(snapshot: &mut Arc<RuntimeSnapshot>, connection: Connection) {
+        let unique = Arc::get_mut(snapshot).unwrap();
+        unique.settings.provider = TEST_CONNECTION.to_owned();
+        unique.connections = Arc::new([Arc::new(connection)]);
+    }
+
+    struct TestServer {
+        base: String,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl TestServer {
+        async fn listen(router: impl FnOnce(u16) -> Router) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let router = router(port);
+            let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            Self { base: format!("http://127.0.0.1:{port}"), task }
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn test_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap()
+    }
+
+    async fn batch(client: &reqwest::Client, base: &str, query: &str) -> (StatusCode, Value) {
+        let response = client.post(format!("{base}/api/transcribe{query}"))
+            .header(header::CONTENT_TYPE, "audio/wav")
+            .body(openai::wav_from_pcm(&[0; 320]))
+            .send().await.unwrap();
+        (response.status(), response.json().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn connection_http_matrix_and_generation_keep_the_original_connection_after_removal() {
+        let upstream = TestServer::listen(|_| Router::new().route("/audio/transcriptions", axum::routing::post(
+            |headers: HeaderMap, body: axum::body::Bytes| async move {
+                assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {CONNECTION_KEY}"));
+                assert!(String::from_utf8_lossy(&body).contains("fixture-whisper"));
+                axum::Json(json!({"text": format!("fixture transcript {CONNECTION_KEY}")}))
+            }
+        ))).await;
+        let mut pinned = test_snapshot(Language::En, 1, crate::secrets::KeyRing::empty());
+        let mut fixture = connection(&upstream.base);
+        fixture.cleanup.enabled = true;
+        configured(&mut pinned, fixture);
+        Arc::get_mut(&mut pinned).unwrap().settings.mode = "live".to_owned();
+        let runtime = Arc::new(SharedRuntime::new(Arc::clone(&pinned)));
+        runtime.pin(77, pinned);
+        let server = TestServer::listen(|port| {
+            let state = Arc::new(test_state(Arc::clone(&runtime), Provider::new(), port));
+            state.recognition.pin(77);
+            router(state)
+        }).await;
+        let client = test_client();
+        let settings: Value = client.get(format!("{}/api/settings", server.base)).send().await.unwrap().json().await.unwrap();
+        assert_eq!(settings["provider"], TEST_CONNECTION);
+        assert_eq!(settings["providers"], json!([
+            {"id":"gemini","kind":"gemini","name":"Gemini","available":false},
+            {"id":TEST_CONNECTION,"kind":"openai","name":"Fixture","available":true,"cleanup":true,
+             "model":"fixture-whisper","cleanupModel":"fixture-chat"}
+        ]));
+        for (query, expected_status, code) in [
+            ("?provider=conn:123456abcdef&mode=smart", 400, "INVALID_MODE"),
+            ("?provider=conn:123456abcdef&mode=smart&session=77", 400, "INVALID_MODE"),
+            ("?provider=nonsense", 400, "UNKNOWN_PROVIDER"),
+            ("?provider=conn:111111111111", 400, "UNKNOWN_PROVIDER"),
+            ("?provider=gemini", 400, "INVALID_MODE"),
+            ("?provider=gemini&session=77", 409, "PROVIDER_MISMATCH"),
+            ("?provider=conn:111111111111&session=77", 409, "PROVIDER_MISMATCH"),
+            ("?mode=smart&session=77", 409, "MODE_MISMATCH"),
+            ("?mode=verbatim&session=77", 409, "MODE_MISMATCH"),
+            ("?provider=conn:123456abcdef&session=78", 409, "STALE_SESSION"),
+            ("?mode=smart", 503, "MISSING_API_KEY"),
+        ] {
+            let (status, body) = batch(&client, &server.base, query).await;
+            assert_eq!(status.as_u16(), expected_status, "{query}: {body}");
+            assert_eq!(body["error"]["code"], code, "{query}");
+        }
+        let live = client.get(format!("{}/api/live?session=77", server.base))
+            .header(header::UPGRADE, "websocket")
+            .header(header::CONNECTION, "Upgrade")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send().await.unwrap();
+        assert_eq!(live.status(), StatusCode::CONFLICT);
+        assert_eq!(live.json::<Value>().await.unwrap()["error"]["code"], "MODE_MISMATCH");
+
+        let mut edited = test_snapshot(Language::En, 2, crate::secrets::KeyRing::empty());
+        let mut changed = connection(&upstream.base);
+        changed.model = "changed-after-pin".to_owned();
+        changed.key = SecretKey::new("changed-after-pin-key".to_owned());
+        configured(&mut edited, changed);
+        runtime.publish(edited);
+        let (status, body) = batch(&client, &server.base, "?provider=conn%3A123456abcdef&session=77").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["text"], "fixture transcript [redacted]");
+        assert_eq!(body["raw"], body["text"]);
+        assert_eq!(body["cleanupError"]["code"], "UPSTREAM_NOT_FOUND");
+        assert_eq!(body["cleanupError"]["ui"]["args"]["name"], "Fixture");
+
+        let mut removed = test_snapshot(Language::En, 3, crate::secrets::KeyRing::empty());
+        Arc::get_mut(&mut removed).unwrap().settings.provider = TEST_CONNECTION.to_owned();
+        runtime.publish(removed);
+        let (_, body) = batch(&client, &server.base, "?provider=conn:123456abcdef&session=77").await;
+        assert_eq!(body["text"], "fixture transcript [redacted]");
+        let (status, body) = batch(&client, &server.base, "?provider=conn:123456abcdef").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "PROVIDER_UNAVAILABLE");
+    }
+
+    #[tokio::test]
+    async fn retiring_a_generation_interrupts_an_in_flight_fragment_before_another_send() {
+        let entered = Arc::new(Semaphore::new(0));
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let upstream = TestServer::listen(|_| {
+            let entered = Arc::clone(&entered);
+            let hits = Arc::clone(&hits);
+            Router::new().route("/audio/transcriptions", axum::routing::post(move || {
+                let entered = Arc::clone(&entered);
+                let hits = Arc::clone(&hits);
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    entered.add_permits(1);
+                    std::future::pending::<axum::Json<Value>>().await
+                }
+            }))
+        }).await;
+        let mut snapshot = test_snapshot(Language::En, 1, crate::secrets::KeyRing::empty());
+        let mut fragmented = connection(&upstream.base);
+        fragmented.max_fragment_seconds = Some(10);
+        configured(&mut snapshot, fragmented);
+        let runtime = Arc::new(SharedRuntime::new(Arc::clone(&snapshot)));
+        runtime.pin(77, snapshot);
+        let recognition = Arc::new(RecognitionSessions::default());
+        recognition.pin(77);
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = TestServer::listen(|port| {
+            let mut state = test_state(Arc::clone(&runtime), Provider::new(), port);
+            state.recognition = Arc::clone(&recognition);
+            state.emit_progress = Box::new(move |progress| { let _ = progress_tx.send(progress); });
+            router(Arc::new(state))
+        }).await;
+        let url = format!("{}/api/transcribe?provider=conn:123456abcdef&session=77", server.base);
+        let request = tokio::spawn(async move {
+            test_client().post(url)
+                .header(header::CONTENT_TYPE, "audio/wav")
+                .body(openai::wav_from_pcm(&vec![0; 11 * SAMPLE_RATE as usize * 2]))
+                .send().await.unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(3), entered.acquire()).await.unwrap().unwrap().forget();
+        let progress = progress_rx.try_recv().expect("progress for the first fragment precedes HTTP");
+        assert_eq!((progress.generation, progress.stage, progress.done, progress.total), (77, "fragment", 0, 2));
+        recognition.retire(77);
+        runtime.retire(77);
+        let response = tokio::time::timeout(Duration::from_secs(3), request).await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.json::<Value>().await.unwrap()["error"]["code"], "STALE_SESSION");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(progress_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn connection_rejections_add_the_auto_hint_only_when_language_was_sent() {
+        let upstream = TestServer::listen(|_| Router::new().route(
+            "/audio/transcriptions", axum::routing::post(|| async { (StatusCode::BAD_REQUEST, CONNECTION_KEY) }),
+        )).await;
+        let mut snapshot = test_snapshot(Language::En, 1, crate::secrets::KeyRing::empty());
+        configured(&mut snapshot, connection(&upstream.base));
+        let runtime = Arc::new(SharedRuntime::new(snapshot));
+        let server = TestServer::listen(|port| router(Arc::new(test_state(Arc::clone(&runtime), Provider::new(), port)))).await;
+        let client = test_client();
+        let query = "?provider=conn:123456abcdef";
+        let (status, body) = batch(&client, &server.base, query).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["error"]["ui"]["key"], "UpstreamConnectionRejected");
+        let mut snapshot = test_snapshot(Language::En, 2, crate::secrets::KeyRing::empty());
+        let mut endpoint = connection(&upstream.base);
+        endpoint.language = Some("ru".to_owned());
+        configured(&mut snapshot, endpoint);
+        runtime.publish(snapshot);
+        let (_, body) = batch(&client, &server.base, query).await;
+        assert_eq!(body["error"]["code"], "UPSTREAM_REJECTED");
+        assert_eq!(body["error"]["ui"]["key"], "UpstreamConnectionRejectedLanguage");
+        assert_eq!(body["error"]["ui"]["args"]["name"], "Fixture");
+        assert!(!body.to_string().contains(CONNECTION_KEY));
+    }
+
+    #[tokio::test]
+    async fn fifth_connection_is_rejected_when_the_shared_admission_limit_is_full() {
+        let upstream = TestServer::listen(|_| Router::new().route("/audio/transcriptions", axum::routing::post(|| async {
+            axum::Json(json!({"text":"Connection transcript"}))
+        }))).await;
+        let mut snapshot = test_snapshot(Language::En, 1, crate::secrets::KeyRing::empty());
+        configured(&mut snapshot, connection(&upstream.base));
+        let mut state = test_state(Arc::new(SharedRuntime::new(snapshot)), Provider::new(), 0);
+        let transport = state.openai.clone();
+        let permits = [(); 4].map(|()| transport.try_admit().unwrap());
+        let server = TestServer::listen(|port| {
+            state.allowed_origins = loopback_origins(port);
+            router(Arc::new(state))
+        }).await;
+        let client = test_client();
+        let query = "?provider=conn:123456abcdef";
+        let (status, body) = batch(&client, &server.base, query).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body["error"]["code"], "SERVER_BUSY");
+        drop(permits);
+        let (status, body) = batch(&client, &server.base, query).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["text"], "Connection transcript");
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-provider"))]
+    #[tokio::test]
+    async fn laboratory_connection_can_run_with_both_gemini_batch_slots_occupied() {
+        let admitted = Arc::new(Semaphore::new(0));
+        let release = Arc::new(Semaphore::new(0));
+        let upstream = TestServer::listen(|port| {
+            let admitted = Arc::clone(&admitted);
+            let release = Arc::clone(&release);
+            Router::new()
+                .route("/upload/v1beta/files", axum::routing::post(move || {
+                    let admitted = Arc::clone(&admitted);
+                    let release = Arc::clone(&release);
+                    async move {
+                        admitted.add_permits(1);
+                        release.acquire().await.unwrap().forget();
+                        [("x-goog-upload-url", format!("http://127.0.0.1:{port}/fixture-finalize"))]
+                    }
+                }))
+                .route("/fixture-finalize", axum::routing::post(move || async move {
+                    axum::Json(json!({"file":{"name":"files/fake","uri":format!("http://127.0.0.1:{port}/v1beta/files/fake")}}))
+                }))
+                .route("/v1beta/interactions", axum::routing::post(|| async {
+                    axum::Json(json!({"output_text":"Gemini transcript"}))
+                }))
+                .route("/v1beta/files/fake", axum::routing::delete(|| async { StatusCode::NO_CONTENT }))
+                .route("/audio/transcriptions", axum::routing::post(|| async {
+                    axum::Json(json!({"text":"Connection transcript"}))
+                }))
+        }).await;
+        let mut snapshot = test_snapshot(Language::En, 1, crate::secrets::KeyRing::new(vec![
+            Arc::new(SecretKey::new("synthetic-gemini-key".to_owned())),
+        ]));
+        configured(&mut snapshot, connection(&upstream.base));
+        let runtime = Arc::new(SharedRuntime::new(snapshot));
+        let server = TestServer::listen(|port| router(Arc::new(test_state(
+            runtime, Provider::for_test(&upstream.base, "ws://127.0.0.1:1"), port,
+        )))).await;
+        let client = test_client();
+        let gemini = ["?mode=smart", "?mode=verbatim"].map(|mode| {
+            let client = client.clone();
+            let base = server.base.clone();
+            tokio::spawn(async move { batch(&client, &base, mode).await })
+        });
+        tokio::time::timeout(Duration::from_secs(3), admitted.acquire_many(2)).await.unwrap().unwrap().forget();
+        let (status, body) = batch(&client, &server.base, "?mode=smart").await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body["error"]["code"], "SERVER_BUSY");
+        let (status, body) = batch(&client, &server.base, "?provider=conn:123456abcdef").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"text":"Connection transcript"}));
+        release.add_permits(2);
+        for task in gemini {
+            let (status, body) = task.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["text"], "Gemini transcript");
+        }
     }
 
     #[test]
@@ -1597,15 +2108,8 @@ mod tests {
             crate::secrets::KeyRing::new(vec![Arc::clone(&pinned_key)]));
         let runtime = Arc::new(SharedRuntime::new(Arc::clone(&initial)));
         runtime.pin(77, initial);
-        let state = AppState {
-            runtime: Arc::clone(&runtime),
-            provider: Arc::new(Provider::new()),
-            batches: Arc::new(Semaphore::new(MAX_CONCURRENT_BATCH)),
-            allowed_origins: loopback_origins(4175),
-            #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
-            diagnostics: Diagnostics::disabled(),
-        };
-        let selected = select_request_snapshot(&state, AudioRoute::Batch,
+        let state = test_state(Arc::clone(&runtime), Provider::new(), 4175);
+        let selected = select_request_snapshot(&state,
             &"/api/transcribe?mode=smart&session=77".parse().expect("request URI"))
             .expect("pinned request revision");
         runtime.publish(test_snapshot(Language::Ru, 2,
@@ -1712,14 +2216,7 @@ mod tests {
         let runtime = Arc::new(SharedRuntime::new(test_snapshot(
             Language::En, 1, crate::secrets::KeyRing::new(Vec::new()),
         )));
-        let state = Arc::new(AppState {
-            runtime,
-            provider: Arc::new(Provider::new()),
-            #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
-            diagnostics: Diagnostics::disabled(),
-            batches: Arc::new(Semaphore::new(MAX_CONCURRENT_BATCH)),
-            allowed_origins: loopback_origins(port),
-        });
+        let state = Arc::new(test_state(runtime, Provider::new(), port));
         let server = tokio::spawn(async move {
             axum::serve(listener, router(state)).await.unwrap();
         });

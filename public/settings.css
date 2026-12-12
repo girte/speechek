@@ -2,7 +2,7 @@
  * The settings window.
  *
  * styles.css carries the palette and the shared controls (mode picker, hint,
- * error, focus ring); this file only adds the layout of the two-section window,
+ * error, focus ring); this file only adds the layout of the sectioned window,
  * the question-mark help panels and the settings-only pieces built on top of
  * them. No new custom properties and no new breakpoints: the window follows the
  * same 850px and 550px steps as the rest of the application.
@@ -275,6 +275,7 @@ body.settings-body [hidden] { display: none !important; }
 .history-row[data-status="transcribing"] .history-glyph { color: var(--muted); }
 .history-time, .history-duration { color: var(--muted); flex: none; font-size: 12px; }
 .history-preview { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history-fail-line { margin: 6px 0 0 25px; color: var(--error); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
 .history-row-head .history-retry { flex: none; padding: 6px 10px; font-size: 12px; }
 .history-row-body { padding: 10px 0 0; }
 .history-row-body audio { width: 100%; margin: 0 0 10px; }
@@ -343,6 +344,86 @@ body.settings-body [hidden] { display: none !important; }
 .history-overlay-countdown { display: none; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
 #history-list { margin-top: 14px; }
 
+/* Recognition: the provider picker with its link to the provider's card, and
+   the one-line summary a connection gets instead of the Gemini fields. */
+.provider-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
+.provider-row .settings-device-select { max-width: 320px; }
+.settings-link { font: inherit; font-size: 14px; font-weight: 600; color: var(--accent-text); background: none; border: 0; border-radius: 4px; padding: 4px 2px; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+.settings-link:hover { color: var(--text); }
+.settings-link:focus-visible { outline: 3px solid var(--accent-text); outline-offset: 2px; }
+.settings-panel .notice { max-width: 600px; margin: 12px 0 0; }
+.provider-summary { max-width: 600px; margin: 0; padding: 12px 14px; color: var(--muted); font-size: 14px; line-height: 1.6; background: var(--surface); border: 1px solid var(--line); border-radius: 7px; overflow-wrap: anywhere; }
+.provider-summary b { color: var(--text); font-weight: 600; }
+.settings-lab-button { padding: 8px 14px; font-size: 13px; }
+
+/* Providers: one card per provider. The Gemini card holds the key editor; a
+   connection card is one draft that «Применить» sends whole. A card that is
+   not applied yet has a dashed border, so a draft never looks like a saved one. */
+.settings-panel > .notice { margin: 0 0 14px; }
+.connection-card { position: relative; max-width: 680px; margin: 0 0 14px; padding: 14px 16px 6px; border: 1px solid var(--line); border-radius: 8px; }
+.connection-card[data-state="draft"] { border-style: dashed; }
+.connection-card:focus-visible { outline: 3px solid var(--accent-text); outline-offset: 2px; }
+.connection-card-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; margin: 0 0 12px; }
+.settings-panel .connection-card h3 { min-width: 0; margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0; overflow-wrap: anywhere; }
+/* styles.css dims every h3 span; a card title is the name itself. */
+.settings-panel .connection-card h3 span { color: inherit; font-size: inherit; font-weight: inherit; }
+.settings-panel .connection-card h3 .connection-kind { color: var(--muted); font-size: 14px; font-weight: 500; }
+.connection-status { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; color: var(--muted); font-size: 12px; }
+.connection-status::before { content: ""; width: 8px; height: 8px; border: 1px solid var(--muted); border-radius: 50%; }
+.connection-status:empty { display: none; }
+.connection-status[data-kind="ok"] { color: var(--accent-text); }
+.connection-status[data-kind="ok"]::before { background: var(--accent-text); border-color: var(--accent-text); }
+.connection-status[data-kind="draft"] { color: var(--notice-text); }
+.connection-status[data-kind="draft"]::before { border-color: var(--notice-text); border-style: dashed; }
+.connection-field { max-width: 600px; margin: 0 0 14px; }
+.connection-field .settings-block-head { margin: 0 0 6px; }
+.connection-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.connection-row .settings-button { flex: none; padding: 8px 12px; font-size: 13px; }
+.settings-input { width: 100%; min-width: 0; padding: 8px 12px; color: var(--text); font-family: Consolas, "Cascadia Code", monospace; font-size: 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 7px; }
+.settings-input:focus-visible { outline: 3px solid var(--accent-text); outline-offset: 2px; }
+.settings-input:disabled, .settings-input:read-only { opacity: .6; }
+.settings-input[aria-invalid="true"], .settings-textarea[aria-invalid="true"] { border-color: var(--error-line); }
+.connection-number { max-width: 160px; }
+.connection-field .settings-device-select { max-width: 256px; }
+.settings-textarea.connection-textarea { min-height: 72px; font-family: inherit; font-size: 13px; }
+.connection-error { margin: 6px 0 0; color: var(--error); font-size: 12px; line-height: 1.45; }
+.connection-state { margin: 6px 0 0; color: var(--accent-text); font-size: 12px; line-height: 1.45; }
+.connection-state:empty { display: none; }
+.connection-state[data-kind="denied"] { color: var(--error); }
+.connection-state[data-kind="warning"] { color: var(--notice-text); }
+.connection-key { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.connection-key-value { min-width: 180px; padding: 8px 12px; font-family: Consolas, "Cascadia Code", monospace; font-size: 13px; background: var(--surface); border: 1px solid var(--line); border-radius: 7px; overflow-wrap: anywhere; user-select: text; }
+.connection-key .settings-input { flex: 1 1 220px; max-width: 320px; }
+.connection-key .settings-button { flex: none; padding: 7px 10px; font-size: 12px; }
+.connection-cleanup { margin: 0 0 14px; padding-left: 14px; border-left: 2px solid var(--line); }
+.connection-inline-actions { margin: 8px 0 0; }
+.connection-advanced { max-width: 600px; margin: 0 0 14px; padding-top: 10px; border-top: 1px solid var(--line); }
+.connection-advanced > summary { width: max-content; max-width: 100%; margin: 0 0 12px; color: var(--accent-text); font-size: 14px; font-weight: 600; border-radius: 4px; cursor: pointer; }
+.connection-advanced > summary:focus-visible { outline: 3px solid var(--accent-text); outline-offset: 2px; }
+.connection-actions { margin-bottom: 6px; }
+.connection-actions [data-action="delete"] { margin-left: auto; }
+.connection-card > .error { margin: 6px 0 10px; }
+.connection-card > .connection-state { margin: 0 0 10px; }
+.settings-danger { color: var(--error); }
+.settings-danger:hover:not(:disabled) { color: var(--error); border-color: var(--error-line); }
+.connection-add { padding: 8px 14px; font-size: 13px; }
+
+/* The model field is a plain input until «Получить модели» answers; then it
+   is a combobox: the server's list under it, and free text still accepted. */
+.combo-wrap { position: relative; display: flex; flex: 1; min-width: 0; }
+.combo-wrap .settings-input[role="combobox"] { padding-right: 38px; }
+.combo-toggle { position: absolute; top: 50%; right: 4px; display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; padding: 0; color: var(--accent-text); font: inherit; background: transparent; border: 0; border-radius: 5px; transform: translateY(-50%); cursor: pointer; }
+.combo-toggle:hover { background: var(--line-soft); }
+.combo-list { position: absolute; top: calc(100% + 4px); right: 0; left: 0; z-index: 3; max-height: 220px; margin: 0; padding: 4px; overflow: auto; list-style: none; background: var(--surface); border: 1px solid var(--line); border-radius: 7px; }
+.combo-list li { padding: 7px 10px; font-family: Consolas, "Cascadia Code", monospace; font-size: 13px; border-radius: 5px; overflow-wrap: anywhere; cursor: pointer; }
+.combo-list li:hover, .combo-list li.is-active { color: var(--text); background: var(--accent); }
+.combo-list li[aria-selected="true"]::after { content: " ✓"; color: var(--accent-text); }
+.combo-list li.is-active[aria-selected="true"]::after { color: var(--text); }
+
+/* History: the provider a recording was recognized with, and the «?» that
+   says why a retry is unavailable right now. */
+.history-method { flex: none; max-width: 40%; padding: 1px 6px; overflow: hidden; color: var(--accent-text); font-family: Consolas, "Cascadia Code", monospace; font-size: 11px; white-space: nowrap; text-overflow: ellipsis; border: 1px solid var(--line); border-radius: 4px; }
+
 .settings-foot {
   border-top: 1px solid var(--line);
   padding: 14px 0 18px;
@@ -355,6 +436,7 @@ body.settings-body [hidden] { display: none !important; }
 }
 .settings-foot-status { display: flex; flex-direction: column; gap: 8px; min-width: 0; flex: 1 1 260px; }
 .settings-partial { color: var(--error); font-size: 12px; line-height: 1.5; margin: 0; max-width: 560px; }
+.settings-foot .error { margin: 0; max-width: 680px; font-size: 13px; }
 
 .settings-dialog {
   width: calc(100% - 32px);
@@ -388,6 +470,10 @@ body.settings-body [hidden] { display: none !important; }
   .settings-help-panel { padding: 9px 11px; }
   .settings-autostart-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) 20px; }
   .settings-dialog { padding: 18px; }
+  .connection-row { flex-wrap: wrap; }
+  .connection-row .combo-wrap { flex-basis: 100%; }
+  .connection-actions [data-action="delete"] { margin-left: 0; }
+  .history-method { max-width: 100%; }
 }
 
 @media (prefers-reduced-motion: reduce) {

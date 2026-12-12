@@ -26,7 +26,6 @@
 //! first and replaced by an escape-free reference token; a string that still
 //! carries an escape is refused rather than routed through that buffer.
 
-use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::io;
@@ -45,6 +44,7 @@ use windows::Win32::Security::Cryptography::{
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
 
+use crate::openai::{Endpoint, Origin, MIN_FRAGMENT_SECONDS, MAX_FRAGMENT_SECONDS};
 use crate::settings::{is_ts_whitespace, ts_trim};
 
 use crate::i18n::{self, Language, MessageId, UiMessage};
@@ -55,8 +55,8 @@ const SECRETS_FILE_NAME: &str = "secrets.bin";
 /// Container magic: exactly four ASCII bytes in front of the DPAPI blob.
 const CONTAINER_MAGIC: &[u8; 4] = b"SPK1";
 
-/// Payload version this module writes and the only one it accepts.
-const CONTAINER_VERSION: u64 = 1;
+/// Payload version this module writes. Version 1 remains readable.
+const CONTAINER_VERSION: u64 = 2;
 
 
 /* -------------------------------------------------------------------------- */
@@ -68,12 +68,224 @@ const CONTAINER_VERSION: u64 = 1;
 /// long-lived copy by accident.
 pub struct SecretKey(Zeroizing<String>);
 
+/// One applied OpenAI-compatible provider. Its key is never serializable.
+pub struct Connection {
+    pub id: String,
+    pub name: String,
+    pub transcription_url: crate::openai::Endpoint,
+    pub models_url: Option<crate::openai::Endpoint>,
+    pub key: SecretKey,
+    pub model: String,
+    pub language: Option<String>,
+    pub prompt: String,
+    pub max_fragment_seconds: Option<u32>,
+    pub cleanup: CleanupConfig,
+}
+
+/// The cleanup configuration, retained even when cleanup is disabled.
+pub struct CleanupConfig {
+    pub enabled: bool,
+    pub chat_url: Option<crate::openai::Endpoint>,
+    pub model: String,
+    pub instruction: String,
+}
+
+impl Connection {
+    pub fn recognize_params(&self) -> crate::openai::RecognizeParams<'_> {
+        crate::openai::RecognizeParams {
+            transcription_url: &self.transcription_url,
+            key: self.key.as_str(),
+            model: &self.model,
+            language: self.language.as_deref(),
+            prompt: Some(&self.prompt).filter(|prompt| !prompt.is_empty()).map(String::as_str),
+            max_fragment_seconds: self.max_fragment_seconds,
+            cleanup: self.cleanup.enabled.then(|| crate::openai::CleanupParams {
+                chat_url: self.cleanup.chat_url.as_ref().expect("enabled cleanup has an endpoint"),
+                model: &self.cleanup.model,
+                instruction: &self.cleanup.instruction,
+            }),
+        }
+    }
+}
+
+pub(crate) fn valid_connection_id(id: &str) -> bool {
+    id.len() == 12 && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Non-secret fields of the settings card and container connection.
+#[derive(Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionCard<S = String> {
+    pub name: S,
+    pub transcription_url: S,
+    pub models_url: Option<S>,
+    pub model: S,
+    pub language: Option<S>,
+    pub prompt: S,
+    pub max_fragment_seconds: Option<u32>,
+    pub cleanup: CleanupCard<S>,
+}
+
+#[derive(Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CleanupCard<S> {
+    pub enabled: bool,
+    pub chat_url: Option<S>,
+    pub model: S,
+    pub instruction: S,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CardError {
+    pub field: &'static str,
+    pub message: MessageId,
+}
+
+impl CardError {
+    pub(crate) fn new(field: &'static str, message: MessageId) -> Self {
+        Self { field, message }
+    }
+}
+
+pub(crate) struct CardEndpoints {
+    pub transcription: Endpoint,
+    pub models: Option<Endpoint>,
+    pub chat: Option<Endpoint>,
+}
+
+impl ConnectionCard {
+    /// Both model discovery and apply check origins before using a key.
+    pub(crate) fn endpoints(&self) -> Result<CardEndpoints, CardError> {
+        let transcription = Endpoint::parse(ts_trim(&self.transcription_url)).map_err(|_| {
+            CardError::new("transcription_url", MessageId::ConnectionUrlInvalid)
+        })?;
+        let origin = transcription.origin();
+        let models = optional_endpoint(self.models_url.as_deref(), "models_url", &origin)?;
+        let chat = optional_endpoint(self.cleanup.chat_url.as_deref(), "cleanup.chat_url", &origin)?;
+        Ok(CardEndpoints { transcription, models, chat })
+    }
+
+    pub(crate) fn validate(
+        mut self,
+        id: String,
+        key: SecretKey,
+        endpoints: CardEndpoints,
+        applied: &[Arc<Connection>],
+    ) -> Result<Connection, CardError> {
+        trim_owned(&mut self.name);
+        if !valid_text(&self.name, 1, 40) || self.name.eq_ignore_ascii_case("gemini") {
+            return Err(CardError::new("name", MessageId::ConnectionNameInvalid));
+        }
+        let folded = self.name.to_lowercase();
+        if applied.iter().any(|entry| entry.id != id && entry.name.to_lowercase() == folded) {
+            return Err(CardError::new("name", MessageId::ConnectionDuplicateName));
+        }
+        validate_connection_key(key.as_str())?;
+        if !valid_text(&self.model, 1, 200) || ts_trim(&self.model).is_empty() {
+            return Err(CardError::new("model", MessageId::ConnectionModelInvalid));
+        }
+        if self.language.as_deref().is_some_and(|code| !crate::dictation_language::connection_language_supported(code)) {
+            return Err(CardError::new("language", MessageId::ConnectionLanguageInvalid));
+        }
+        if self.prompt.chars().count() > 4000 {
+            return Err(CardError::new("prompt", MessageId::ConnectionPromptInvalid));
+        }
+        if self.max_fragment_seconds.is_some_and(|seconds| !(MIN_FRAGMENT_SECONDS..=MAX_FRAGMENT_SECONDS).contains(&seconds)) {
+            return Err(CardError::new("max_fragment_seconds", MessageId::ConnectionFragmentInvalid));
+        }
+        if self.cleanup.enabled && endpoints.chat.is_none() {
+            return Err(CardError::new("cleanup.chat_url", MessageId::ConnectionUrlInvalid));
+        }
+        if !valid_text(&self.cleanup.model, 0, 200)
+            || (self.cleanup.enabled && ts_trim(&self.cleanup.model).is_empty())
+        {
+            return Err(CardError::new("cleanup.model", MessageId::ConnectionModelInvalid));
+        }
+        if !(usize::from(self.cleanup.enabled)..=8000).contains(&ts_trim(&self.cleanup.instruction).chars().count()) {
+            return Err(CardError::new("cleanup.instruction", MessageId::ConnectionInstructionInvalid));
+        }
+        Ok(Connection {
+            id,
+            name: self.name,
+            transcription_url: endpoints.transcription,
+            models_url: endpoints.models,
+            key,
+            model: self.model,
+            language: self.language,
+            prompt: self.prompt,
+            max_fragment_seconds: self.max_fragment_seconds,
+            cleanup: CleanupConfig {
+                enabled: self.cleanup.enabled,
+                chat_url: endpoints.chat,
+                model: self.cleanup.model,
+                instruction: self.cleanup.instruction,
+            },
+        })
+    }
+}
+
+impl Connection {
+    pub(crate) fn card(&self) -> ConnectionCard<&str> {
+        ConnectionCard {
+            name: &self.name,
+            transcription_url: self.transcription_url.as_str(),
+            models_url: self.models_url.as_ref().map(Endpoint::as_str),
+            model: &self.model,
+            language: self.language.as_deref(),
+            prompt: &self.prompt,
+            max_fragment_seconds: self.max_fragment_seconds,
+            cleanup: CleanupCard {
+                enabled: self.cleanup.enabled,
+                chat_url: self.cleanup.chat_url.as_ref().map(Endpoint::as_str),
+                model: &self.cleanup.model,
+                instruction: &self.cleanup.instruction,
+            },
+        }
+    }
+}
+
+pub(crate) fn validate_connection_key(key: &str) -> Result<(), CardError> {
+    if !(1..=4096).contains(&key.chars().count())
+        || key.chars().any(|ch| ch.is_control() || ch.is_whitespace() || is_ts_whitespace(ch))
+    {
+        return Err(CardError::new("key", MessageId::ConnectionKeyInvalid));
+    }
+    Ok(())
+}
+
+fn valid_text(value: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&value.chars().count()) && !value.chars().any(char::is_control)
+}
+
+fn trim_owned(value: &mut String) {
+    let trimmed_start = value.trim_start_matches(is_ts_whitespace);
+    let start = value.len() - trimmed_start.len();
+    let len = trimmed_start.trim_end_matches(is_ts_whitespace).len();
+    value.truncate(start + len);
+    value.drain(..start);
+}
+
+fn optional_endpoint(raw: Option<&str>, field: &'static str, origin: &Origin) -> Result<Option<Endpoint>, CardError> {
+    let Some(value) = raw.map(ts_trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let endpoint = Endpoint::parse(value).map_err(|_| CardError::new(field, MessageId::ConnectionUrlInvalid))?;
+    if endpoint.origin() != *origin {
+        return Err(CardError::new(field, MessageId::ConnectionOriginMismatch));
+    }
+    Ok(Some(endpoint))
+}
+
 impl SecretKey {
     /// Takes ownership of `value` without copying it. Callers must hand over
     /// the last existing `String`; a copy left behind is plaintext this module
     /// cannot clear.
     pub(crate) fn new(value: String) -> Self {
         Self(Zeroizing::new(value))
+    }
+
+    pub(crate) fn from_zeroizing(value: Zeroizing<String>) -> Self {
+        Self(value)
     }
 
     /// The key material, borrowed for the one place that has to use it.
@@ -230,7 +442,7 @@ impl fmt::Debug for KeyRing {
 
 impl KeyRing {
     /// Wraps an already-normalized list. `normalize_key_text` and
-    /// [`load_secret_keys`] are the sources of such a list; `encode_secret_keys`
+    /// [`load_secret_store`] are the sources of such a list; `encode_secret_store`
     /// re-checks the rules before anything reaches the disk.
     pub(crate) fn new(keys: Vec<Arc<SecretKey>>) -> Self {
         Self {
@@ -423,21 +635,44 @@ pub fn read_secret_container(path: &Path) -> Result<Vec<u8>, SecretStoreError> {
     fs::read(path).map_err(|error| SecretStoreError::from_io(path, &error))
 }
 
-/// Loads and decrypts the key store for the current Windows user and wraps it
-/// in a fresh ring with its cursor at zero. A missing file is `Missing`, a
-/// foreign or truncated or undecryptable container is `Corrupt`, and a valid
-/// container holding an empty list yields an empty ring - which is a real
-/// state, because the user cleared the list on purpose.
-pub fn load_secret_keys(path: &Path) -> Result<Arc<KeyRing>, SecretStoreError> {
-    let container = read_secret_container(path)?;
-    Ok(Arc::new(KeyRing::new(decode_container(path, &container)?)))
+/// The complete applied configuration held by the DPAPI container.
+pub struct SecretStore {
+    pub keys: Arc<KeyRing>,
+    pub connections: Arc<[Arc<Connection>]>,
 }
 
-/// Encrypts a key list into a complete `SPK1` container for the current
-/// Windows user. The list is re-validated so a caller cannot write a container
-/// that `load_secret_keys` would refuse; the plaintext JSON buffer is zeroed as
-/// soon as DPAPI has consumed it.
-pub fn encode_secret_keys(keys: &[Arc<SecretKey>]) -> Result<Vec<u8>, SecretStoreError> {
+impl Default for SecretStore {
+    fn default() -> Self {
+        Self { keys: Arc::new(KeyRing::empty()), connections: Arc::default() }
+    }
+}
+
+pub(crate) fn connections_equal(left: &[Arc<Connection>], right: &[Arc<Connection>]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(left, right)| {
+        left.id == right.id && left.card() == right.card() && left.key.as_str() == right.key.as_str()
+    })
+}
+
+impl fmt::Debug for SecretStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("SecretStore")
+            .field("keys", &self.keys)
+            .field("connection_count", &self.connections.len())
+            .finish()
+    }
+}
+
+/// Loads both roles from one DPAPI payload without rewriting it.
+pub fn load_secret_store(path: &Path) -> Result<SecretStore, SecretStoreError> {
+    decode_container(path, &read_secret_container(path)?)
+}
+
+/// Encrypts both roles as one version 2 payload. The plaintext is cleared
+/// after DPAPI consumes it.
+pub(crate) fn encode_secret_store(
+    keys: &[Arc<SecretKey>],
+    connections: &[Arc<Connection>],
+) -> Result<Vec<u8>, SecretStoreError> {
     for (index, key) in keys.iter().enumerate() {
         let line = index + 1;
         let value = key.as_str();
@@ -461,16 +696,49 @@ pub fn encode_secret_keys(keys: &[Arc<SecretKey>]) -> Result<Vec<u8>, SecretStor
     // Worst case every key byte becomes a six-byte `\u00xx` escape, so the
     // buffer is sized once and never grows: a reallocation would leave a
     // plaintext copy in freed memory that `Zeroizing` cannot reach.
-    let capacity = keys
-        .iter()
-        .fold(32usize, |total, key| total + key.as_str().len() * 6 + 3);
+    let capacity = keys.iter().fold(64usize, |total, key| total + key.as_str().len() * 6 + 3)
+        + connections.iter().map(|connection| {
+            let card = connection.card();
+            let sizes = [connection.id.as_str(), card.name, card.transcription_url,
+                card.models_url.unwrap_or_default(), connection.key.as_str(), card.model,
+                card.language.unwrap_or_default(), card.prompt, card.cleanup.chat_url.unwrap_or_default(),
+                card.cleanup.model, card.cleanup.instruction];
+            256 + sizes.iter().map(|value| value.len() * 6).sum::<usize>()
+        }).sum::<usize>();
     let mut json = Zeroizing::new(String::with_capacity(capacity));
-    let _ = write!(json, "{{\"version\":{CONTAINER_VERSION},\"keys\":[");
+    let _ = write!(json, "{{\"version\":{CONTAINER_VERSION},\"gemini_keys\":[");
     for (index, key) in keys.iter().enumerate() {
         if index > 0 {
             json.push(',');
         }
         push_json_string(&mut json, key.as_str());
+    }
+    json.push_str("],\"connections\":[");
+    for (index, connection) in connections.iter().enumerate() {
+        if index != 0 {
+            json.push(',');
+        }
+        let card = connection.card();
+        json.push('{');
+        for (field, value) in [
+            ("id", Some(connection.id.as_str())), ("name", Some(card.name)),
+            ("transcription_url", Some(card.transcription_url)), ("models_url", card.models_url),
+            ("key", Some(connection.key.as_str())), ("model", Some(card.model)),
+            ("language", card.language), ("prompt", Some(card.prompt)),
+        ] {
+            push_json_field(&mut json, field, value);
+        }
+        json.push_str("\"max_fragment_seconds\":");
+        match card.max_fragment_seconds {
+            Some(seconds) => { let _ = write!(json, "{seconds}"); }
+            None => json.push_str("null"),
+        }
+        let _ = write!(json, ",\"cleanup\":{{\"enabled\":{},", card.cleanup.enabled);
+        push_json_field(&mut json, "chat_url", card.cleanup.chat_url);
+        push_json_field(&mut json, "model", Some(card.cleanup.model));
+        json.push_str("\"instruction\":");
+        push_json_string(&mut json, card.cleanup.instruction);
+        json.push_str("}}");
     }
     json.push_str("]}");
 
@@ -489,10 +757,7 @@ pub fn encode_secret_keys(keys: &[Arc<SecretKey>]) -> Result<Vec<u8>, SecretStor
 /// and deserializes the document through the typed visitor below. A foreign
 /// header, a truncated blob, a payload that is not UTF-8 text or a document that
 /// breaks the format is damage, never an empty list.
-fn decode_container(
-    path: &Path,
-    container: &[u8],
-) -> Result<Vec<Arc<SecretKey>>, SecretStoreError> {
+pub(crate) fn decode_container(path: &Path, container: &[u8]) -> Result<SecretStore, SecretStoreError> {
     if container.len() < CONTAINER_MAGIC.len()
         || &container[..CONTAINER_MAGIC.len()] != CONTAINER_MAGIC
     {
@@ -521,7 +786,62 @@ fn decode_container(
         .map_err(|_| {
             SecretStoreError::corrupt(path, UiMessage::new(MessageId::SecretContainerTrailing))
         })?;
-    materialize_keys(path, repaired_values, document)
+    let mut repaired_values: Vec<_> = repaired_values.into_iter().map(Some).collect();
+    let keys = materialize_keys(path, &mut repaired_values, document.keys)?;
+    let mut connections = Vec::with_capacity(document.connections.len());
+    let invalid = |message| SecretStoreError::problem(
+        SecretStoreKind::Invalid, path, UiMessage::new(message),
+    );
+    for entry in document.connections {
+        let mut resolve = |value| resolve_string(path, &mut repaired_values, value);
+        let id = take_string(resolve(entry.id)?);
+        if !valid_connection_id(&id) || connections.iter().any(|entry: &Arc<Connection>| entry.id == id) {
+            return Err(invalid(MessageId::ConnectionIdInvalid));
+        }
+        let key = SecretKey::from_zeroizing(resolve(entry.key)?);
+        let card = ConnectionCard {
+            name: take_string(resolve(entry.name)?),
+            transcription_url: take_string(resolve(entry.transcription_url)?),
+            models_url: entry.models_url.map(&mut resolve).transpose()?.map(take_string),
+            model: take_string(resolve(entry.model)?),
+            language: entry.language.map(&mut resolve).transpose()?.map(take_string),
+            prompt: take_string(resolve(entry.prompt)?),
+            max_fragment_seconds: entry.max_fragment_seconds,
+            cleanup: CleanupCard {
+                enabled: entry.cleanup.enabled,
+                chat_url: entry.cleanup.chat_url.map(&mut resolve).transpose()?.map(take_string),
+                model: take_string(resolve(entry.cleanup.model)?),
+                instruction: take_string(resolve(entry.cleanup.instruction)?),
+            },
+        };
+        let endpoints = card.endpoints().map_err(|error| invalid(error.message))?;
+        let validated = card.validate(id, key, endpoints, &connections)
+            .map_err(|error| invalid(error.message))?;
+        connections.push(Arc::new(validated));
+    }
+    Ok(SecretStore { keys: Arc::new(KeyRing::new(keys)), connections: connections.into() })
+}
+
+fn take_string(mut value: Zeroizing<String>) -> String {
+    std::mem::take(&mut *value)
+}
+
+fn resolve_string(
+    path: &Path,
+    repaired_values: &mut [Option<Zeroizing<String>>],
+    value: DocumentString<'_>,
+) -> Result<Zeroizing<String>, SecretStoreError> {
+    match document_token(value.text) {
+        DocumentToken::Literal(text) => Ok(Zeroizing::new(text.to_owned())),
+        DocumentToken::Repaired(reference) => {
+            let slot = repaired_values.get_mut(reference - 1).ok_or_else(|| {
+                SecretStoreError::corrupt(path, UiMessage::new(MessageId::SecretContainerReferenceOutside))
+            })?;
+            slot.take().ok_or_else(|| {
+                SecretStoreError::corrupt(path, UiMessage::new(MessageId::SecretContainerReferenceRepeat))
+            })
+        }
+    }
 }
 
 /// Applies the key-list rules to the resolved strings and moves each one into a
@@ -529,35 +849,13 @@ fn decode_container(
 /// 1-based position. No value is echoed, logged or returned.
 fn materialize_keys(
     path: &Path,
-    repaired_values: Vec<Zeroizing<String>>,
+    repaired_values: &mut [Option<Zeroizing<String>>],
     values: Vec<DocumentString<'_>>,
 ) -> Result<Vec<Arc<SecretKey>>, SecretStoreError> {
-    // Each repaired string is used by exactly one reference; the slot is left
-    // empty afterwards so the same string can never be handed out twice.
-    let mut repaired_values: Vec<Option<Zeroizing<String>>> =
-        repaired_values.into_iter().map(Some).collect();
     let mut keys: Vec<Arc<SecretKey>> = Vec::with_capacity(values.len());
     for (index, value) in values.into_iter().enumerate() {
         let line = index + 1;
-        let mut key = match document_token(&value.text) {
-            DocumentToken::Literal(text) => Zeroizing::new(text.to_owned()),
-            DocumentToken::Repaired(reference) => {
-                match repaired_values.get_mut(reference.wrapping_sub(1)) {
-                    Some(slot) => slot.take().ok_or_else(|| {
-                        SecretStoreError::corrupt(
-                            path,
-                            UiMessage::new(MessageId::SecretContainerReferenceRepeat),
-                        )
-                    })?,
-                    None => {
-                        return Err(SecretStoreError::corrupt(
-                            path,
-                            UiMessage::new(MessageId::SecretContainerReferenceOutside),
-                        ))
-                    }
-                }
-            }
-        };
+        let key = resolve_string(path, repaired_values, value)?;
         let text = key.as_str();
         if text.is_empty() {
             return Err(SecretStoreError::invalid(path, line, MessageId::KeyEmpty));
@@ -572,8 +870,7 @@ fn materialize_keys(
             return Err(SecretStoreError::invalid(path, line, MessageId::KeyDuplicate));
         }
 
-        // `mem::take` moves the value out, leaving a buffer that owns nothing.
-        keys.push(Arc::new(SecretKey::new(std::mem::take(&mut *key))));
+        keys.push(Arc::new(SecretKey::from_zeroizing(key)));
     }
     Ok(keys)
 }
@@ -807,10 +1104,10 @@ fn document_token(text: &str) -> DocumentToken<'_> {
 /// One string taken from the repaired document: either the literal text the
 /// document held, or a reference to a string the repair pass decoded.
 struct DocumentString<'de> {
-    text: Cow<'de, str>,
+    text: &'de str,
 }
 
-impl<'de> Deserialize<'de> for DocumentString<'de> {
+impl<'de: 'a, 'a> Deserialize<'de> for DocumentString<'a> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
@@ -829,7 +1126,7 @@ impl<'de> Deserialize<'de> for DocumentString<'de> {
                 E: de::Error,
             {
                 Ok(DocumentString {
-                    text: Cow::Borrowed(value),
+                    text: value,
                 })
             }
 
@@ -844,66 +1141,89 @@ impl<'de> Deserialize<'de> for DocumentString<'de> {
             }
         }
 
-        deserializer.deserialize_str(StringVisitor)
+        Ok(deserializer.deserialize_str(StringVisitor)?)
     }
 }
 
-/// Reads the document `{"version":1,"keys":[...]}` from the repaired text. The
-/// version must be the integer this module writes, no member may repeat or be
-/// unknown, and the key strings come back as [`DocumentString`] tokens that
-/// [`materialize_keys`] resolves against the repaired values.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredConnection<'a> {
+    #[serde(borrow)]
+    id: DocumentString<'a>,
+    #[serde(borrow)]
+    name: DocumentString<'a>,
+    #[serde(borrow)]
+    transcription_url: DocumentString<'a>,
+    #[serde(borrow)]
+    models_url: Option<DocumentString<'a>>,
+    #[serde(borrow)]
+    key: DocumentString<'a>,
+    #[serde(borrow)]
+    model: DocumentString<'a>,
+    #[serde(borrow)]
+    language: Option<DocumentString<'a>>,
+    #[serde(borrow)]
+    prompt: DocumentString<'a>,
+    max_fragment_seconds: Option<u32>,
+    #[serde(borrow)]
+    cleanup: CleanupCard<DocumentString<'a>>,
+}
+
+struct StoredDocument<'a> {
+    keys: Vec<DocumentString<'a>>,
+    connections: Vec<StoredConnection<'a>>,
+}
+
+/// Reads both allowed schemas from text whose strings carry no JSON escapes.
 struct DocumentVisitor<'a> {
     table: &'a [Zeroizing<String>],
 }
 
 impl<'de> Visitor<'de> for DocumentVisitor<'_> {
-    type Value = Vec<DocumentString<'de>>;
+    type Value = StoredDocument<'de>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("объект с полями version и keys")
+        formatter.write_str("a versioned secret container")
     }
 
     fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
     where
         A: MapAccess<'de>,
     {
-        let mut version_seen = false;
-        let mut keys: Option<Vec<DocumentString<'de>>> = None;
+        let mut version: Option<u64> = None;
+        let mut keys = None;
+        let mut gemini_keys = None;
+        let mut connections = None;
         while let Some(field) = map.next_key::<DocumentString<'de>>()? {
-            let name: &str = match document_token(&field.text) {
+            let name = match document_token(field.text) {
                 DocumentToken::Literal(text) => text,
-                DocumentToken::Repaired(reference) => self
-                    .table
-                    .get(reference.wrapping_sub(1))
+                DocumentToken::Repaired(reference) => self.table.get(reference - 1)
                     .map(|value| value.as_str())
                     .ok_or_else(|| de::Error::custom("string reference out of range"))?,
             };
             match name {
-                "version" => {
-                    if version_seen {
-                        return Err(de::Error::duplicate_field("version"));
-                    }
-                    // Only the exact integer this module writes: `1.0`, `1e0`
-                    // and `"1"` are refused by the `u64` visitor.
-                    if map.next_value::<u64>()? != CONTAINER_VERSION {
-                        return Err(de::Error::custom("unsupported container version"));
-                    }
-                    version_seen = true;
-                }
-                "keys" => {
-                    if keys.is_some() {
-                        return Err(de::Error::duplicate_field("keys"));
-                    }
-                    keys = Some(map.next_value::<Vec<DocumentString<'de>>>()?);
-                }
-                _ => return Err(de::Error::custom("unexpected container field")),
+                "version" if version.is_none() => version = Some(map.next_value()?),
+                "keys" if keys.is_none() => keys = Some(map.next_value()?),
+                "gemini_keys" if gemini_keys.is_none() => gemini_keys = Some(map.next_value()?),
+                "connections" if connections.is_none() => connections = Some(map.next_value()?),
+                _ => return Err(de::Error::custom("unexpected or repeated container field")),
             }
         }
-        if !version_seen {
-            return Err(de::Error::missing_field("version"));
+        match (version, keys, gemini_keys, connections) {
+            (Some(1), Some(keys), None, None) => Ok(StoredDocument { keys, connections: Vec::new() }),
+            (Some(CONTAINER_VERSION), None, Some(keys), Some(connections)) => Ok(StoredDocument { keys, connections }),
+            _ => Err(de::Error::custom("unsupported container document")),
         }
-        keys.ok_or_else(|| de::Error::missing_field("keys"))
     }
+}
+
+fn push_json_field(out: &mut String, field: &str, value: Option<&str>) {
+    let _ = write!(out, "\"{field}\":");
+    match value {
+        Some(value) => push_json_string(out, value),
+        None => out.push_str("null"),
+    }
+    out.push(',');
 }
 
 /// Writes one JSON string, escaping exactly what the format requires; a key
@@ -1061,4 +1381,100 @@ pub(crate) fn unprotect_bytes(ciphertext: &[u8]) -> windows::core::Result<Zeroiz
     }
     let output = OutputBlob(output);
     Ok(Zeroizing::new(output.as_slice().to_vec()))
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+
+    fn card() -> ConnectionCard {
+        ConnectionCard {
+            name: " Provider ".to_owned(),
+            transcription_url: "https://example.test/v1/audio/transcriptions?client=one".to_owned(),
+            models_url: Some("https://EXAMPLE.test:443/v1/models".to_owned()),
+            model: "asr".to_owned(),
+            language: Some("ru".to_owned()),
+            prompt: "context".to_owned(),
+            max_fragment_seconds: Some(10),
+            cleanup: CleanupCard {
+                enabled: true,
+                chat_url: Some("https://example.test/v1/chat/completions".to_owned()),
+                model: "clean".to_owned(),
+                instruction: " edit \n  ".to_owned(),
+            },
+        }
+    }
+
+    fn validate(card: ConnectionCard, key: &str, applied: &[Arc<Connection>]) -> Result<Connection, CardError> {
+        let endpoints = card.endpoints()?;
+        card.validate("aabb1234ccdd".to_owned(), SecretKey::new(key.to_owned()), endpoints, applied)
+    }
+
+    #[test]
+    fn connection_cards_reject_each_invalid_field() {
+        type Case = (&'static str, fn(&mut ConnectionCard));
+        let cases: &[Case] = &[
+            ("name", |card| card.name = "  ".to_owned()),
+            ("name", |card| card.name = "a".repeat(41)),
+            ("name", |card| card.name = "GeMiNi".to_owned()),
+            ("name", |card| card.name = "bad\u{7f}name".to_owned()),
+            ("transcription_url", |card| card.transcription_url.clear()),
+            ("transcription_url", |card| card.transcription_url = "/v1/audio/transcriptions".to_owned()),
+            ("transcription_url", |card| card.transcription_url = "http://example.test/stt".to_owned()),
+            ("transcription_url", |card| card.transcription_url = "ftp://example.test/stt".to_owned()),
+            ("transcription_url", |card| card.transcription_url = "https://user:pass@example.test/stt".to_owned()),
+            ("transcription_url", |card| card.transcription_url.push_str("#fragment")),
+            ("models_url", |card| card.models_url = Some("https://example.test:444/models".to_owned())),
+            ("model", |card| card.model.clear()),
+            ("model", |card| card.model = "a".repeat(201)),
+            ("model", |card| card.model.push('\t')),
+            ("language", |card| card.language = Some("ru-RU".to_owned())),
+            ("language", |card| card.language = Some("zz".to_owned())),
+            ("prompt", |card| card.prompt = "a".repeat(4001)),
+            ("max_fragment_seconds", |card| card.max_fragment_seconds = Some(9)),
+            ("max_fragment_seconds", |card| card.max_fragment_seconds = Some(601)),
+            ("cleanup.chat_url", |card| card.cleanup.chat_url = None),
+            ("cleanup.chat_url", |card| card.cleanup.chat_url = Some("https://other.example.test/chat".to_owned())),
+            ("cleanup.model", |card| card.cleanup.model.clear()),
+            ("cleanup.model", |card| card.cleanup.model = "a".repeat(201)),
+            ("cleanup.model", |card| card.cleanup.model.push('\t')),
+            ("cleanup.instruction", |card| card.cleanup.instruction = " \n ".to_owned()),
+            ("cleanup.instruction", |card| card.cleanup.instruction = "a".repeat(8001)),
+        ];
+        for (field, change) in cases {
+            let mut input = card();
+            change(&mut input);
+            assert_eq!(validate(input, "fixture", &[]).err().unwrap().field, *field);
+        }
+        for key in ["", "a b", "a\u{7f}b", "a\u{0085}b", "a\0b", &"a".repeat(4097)] {
+            assert_eq!(validate(card(), key, &[]).err().unwrap().field, "key");
+        }
+        let mut existing = validate(card(), "fixture", &[]).unwrap();
+        assert_eq!(existing.name, "Provider");
+        assert_eq!(existing.recognize_params().language, Some("ru"));
+        existing.id = "111111111111".to_owned();
+        let mut duplicate = card();
+        duplicate.name = "provider".to_owned();
+        assert_eq!(validate(duplicate, "fixture", &[Arc::new(existing)]).err().unwrap().message, MessageId::ConnectionDuplicateName);
+    }
+
+    #[test]
+    fn version_two_round_trips_escaped_credentials_and_disabled_cleanup() {
+        let mut card = card();
+        card.name = "{17}".to_owned();
+        card.prompt = "quoted \"context\"\nsecond line".to_owned();
+        card.cleanup.enabled = false;
+        card.cleanup.instruction = "~quote \"first\" then 😀".to_owned();
+        card.max_fragment_seconds = Some(600);
+        let connection = Arc::new(validate(card, "fake-\\\"-key", &[]).unwrap());
+        let keys = normalize_key_text("fake-gemini").unwrap();
+        let bytes = encode_secret_store(keys.keys(), std::slice::from_ref(&connection)).unwrap();
+        let read = decode_container(Path::new("fixture.bin"), &bytes).unwrap();
+        assert!(list_equal(keys.keys(), read.keys.keys()));
+        assert!(connections_equal(std::slice::from_ref(&connection), &read.connections));
+        assert!(read.connections[0].recognize_params().cleanup.is_none());
+
+        let bogus = [CONTAINER_MAGIC.as_slice(), &bytes[4..12]].concat();
+        assert!(decode_container(Path::new("fixture.bin"), &bogus).is_err());
+    }
 }

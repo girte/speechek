@@ -38,45 +38,118 @@
 
     <div class="settings-layout">
       <nav class="settings-nav" role="tablist" aria-label="Settings sections" data-i18n-aria-label="SettingsSectionsAria">
-        <button type="button" class="settings-tab" id="tab-general" role="tab" aria-selected="true" aria-controls="panel-general" data-i18n="SettingsGeneralTab">General settings</button>
-        <button type="button" class="settings-tab" id="tab-keys" role="tab" aria-selected="false" aria-controls="panel-keys" tabindex="-1" data-i18n="SettingsKeysTab">API keys</button>
-        <button type="button" class="settings-tab" id="tab-history" role="tab" aria-selected="false" aria-controls="panel-history" tabindex="-1" data-i18n="SettingsHistoryTab">Recording history</button>
+        <button type="button" class="settings-tab" id="tab-recognition" role="tab" aria-selected="true" aria-controls="panel-recognition" data-i18n="SettingsRecognitionTab">Recognition</button>
+        <button type="button" class="settings-tab" id="tab-providers" role="tab" aria-selected="false" aria-controls="panel-providers" tabindex="-1" data-i18n="SettingsProvidersTab">Providers</button>
+        <button type="button" class="settings-tab" id="tab-general" role="tab" aria-selected="false" aria-controls="panel-general" tabindex="-1" data-i18n="SettingsGeneralTab">General</button>
+        <button type="button" class="settings-tab" id="tab-history" role="tab" aria-selected="false" aria-controls="panel-history" tabindex="-1" data-i18n="SettingsHistoryTab">History</button>
       </nav>
 
       <div class="settings-panels">
-        <section class="settings-panel" id="panel-general" role="tabpanel" aria-labelledby="tab-general" tabindex="-1">
+        <section class="settings-panel" id="panel-recognition" role="tabpanel" aria-labelledby="tab-recognition" tabindex="-1">
           <div class="settings-block">
             <div class="settings-block-head">
-              <h2 class="settings-block-title" id="mode-title" data-i18n="SettingsModeTitle">Recognition mode</h2>
-              <button type="button" class="settings-help" aria-label="Help: recognition mode" data-i18n-aria-label="SettingsModeHelpAria" aria-expanded="false" aria-controls="help-mode" aria-describedby="help-mode">?</button>
-              <div class="settings-help-panel" role="tooltip" id="help-mode" hidden data-i18n="SettingsModeHelp">Live Smart works while you speak. Smart processes the recording after stopping, while Verbatim preserves the words without Smart editing. A new mode applies to the next recording.</div>
+              <label class="settings-field-title" for="provider-picker" data-i18n="SettingsRecognitionProvider">Provider</label>
+              <button type="button" class="settings-help" aria-label="Help: provider" data-i18n-aria-label="SettingsRecognitionProviderHelpAria" aria-expanded="false" aria-controls="help-provider" aria-describedby="help-provider">?</button>
+              <div class="settings-help-panel" role="tooltip" id="help-provider" hidden data-i18n="SettingsRecognitionProviderHelp">Which service recognizes your speech. Keys and provider settings are in “Providers”. The choice applies from the next recording.</div>
             </div>
-            <fieldset class="mode-picker" id="mode-picker" aria-labelledby="mode-title">
-              <div class="settings-options">
-                <label><input type="radio" name="transcription-mode" value="live"><span><b class="settings-mode-label" data-i18n="ModeLiveLabel">Live Smart</b> <small data-i18n="SettingsLiveHint">text while speaking</small></span></label>
-                <label><input type="radio" name="transcription-mode" value="smart"><span><b class="settings-mode-label" data-i18n="ModeSmartLabel">Smart</b> <small data-i18n="SettingsSmartHint">after recording, with editing</small></span></label>
-                <label><input type="radio" name="transcription-mode" value="verbatim"><span><b class="settings-mode-label" data-i18n="ModeVerbatimLabel">Verbatim</b> <small data-i18n="SettingsVerbatimHint">after recording, without editing</small></span></label>
+            <div class="provider-row">
+              <select id="provider-picker" class="settings-device-select" aria-describedby="provider-notice"></select>
+              <button type="button" class="settings-link" id="configure-provider" data-i18n="SettingsRecognitionConfigure">Configure →</button>
+            </div>
+            <p class="notice" id="provider-notice" role="status" hidden></p>
+          </div>
+
+          <div class="settings-block" id="connection-recognition" hidden>
+            <h2 class="settings-block-title" id="provider-summary-title"></h2>
+            <p class="provider-summary" id="provider-summary" aria-labelledby="provider-summary-title"></p>
+          </div>
+
+          <div id="gemini-recognition" hidden>
+            <div class="settings-block">
+              <div class="settings-block-head">
+                <h2 class="settings-block-title" id="mode-title" data-i18n="SettingsModeTitle">Recognition mode</h2>
+                <button type="button" class="settings-help" aria-label="Help: recognition mode" data-i18n-aria-label="SettingsModeHelpAria" aria-expanded="false" aria-controls="help-mode" aria-describedby="help-mode">?</button>
+                <div class="settings-help-panel" role="tooltip" id="help-mode" hidden data-i18n="SettingsModeHelp">Live Smart works while you speak. Smart processes the recording after stopping, while Verbatim preserves the words without Smart editing. A new mode applies to the next recording.</div>
               </div>
-            </fieldset>
-            <div class="settings-lab-row">
-              <button type="button" class="settings-button" id="action-lab" data-i18n="SettingsCompareModes">Compare modes in real time</button>
+              <fieldset class="mode-picker" id="mode-picker" aria-labelledby="mode-title">
+                <div class="settings-options">
+                  <label><input type="radio" name="transcription-mode" value="live"><span><b class="settings-mode-label" data-i18n="ModeLiveLabel">Live Smart</b> <small data-i18n="SettingsLiveHint">text while speaking</small></span></label>
+                  <label><input type="radio" name="transcription-mode" value="smart"><span><b class="settings-mode-label" data-i18n="ModeSmartLabel">Smart</b> <small data-i18n="SettingsSmartHint">after recording, with editing</small></span></label>
+                  <label><input type="radio" name="transcription-mode" value="verbatim"><span><b class="settings-mode-label" data-i18n="ModeVerbatimLabel">Verbatim</b> <small data-i18n="SettingsVerbatimHint">after recording, without editing</small></span></label>
+                </div>
+              </fieldset>
+            </div>
+
+            <div class="settings-field">
+              <div class="settings-block-head">
+                <label class="settings-field-title" for="dictation-language-primary" data-i18n="SettingsDictationLanguageLabel">Dictation language</label>
+                <button type="button" class="settings-help" aria-label="Help: dictation language" data-i18n-aria-label="SettingsDictationLanguageHelpAria" aria-expanded="false" aria-controls="help-dictation-language" aria-describedby="help-dictation-language">?</button>
+                <div class="settings-help-panel" role="tooltip" id="help-dictation-language" hidden data-i18n="SettingsDictationLanguageHelp">Auto-detect suits most cases. If you dictate in one language, choose it: Gemini gets a hint that helps it recognize speech more accurately. Add a second language if you mix two, for example Russian speech with English terms. Dictate in the language you chose.</div>
+              </div>
+              <div class="settings-dictation-languages">
+                <select class="settings-device-select" id="dictation-language-primary"></select>
+                <select class="settings-device-select" id="dictation-language-secondary" aria-label="Second dictation language" data-i18n-aria-label="SettingsDictationLanguageSecondAria" hidden></select>
+              </div>
+            </div>
+
+            <div class="settings-field">
+              <div class="settings-block-head">
+                <label class="settings-field-title" for="vocabulary-text" data-i18n="SettingsVocabularyLabel">Custom vocabulary</label>
+                <button type="button" class="settings-help" aria-label="Help: custom vocabulary" data-i18n-aria-label="SettingsVocabularyHelpAria" aria-expanded="false" aria-controls="help-vocabulary" aria-describedby="help-vocabulary">?</button>
+                <div class="settings-help-panel" role="tooltip" id="help-vocabulary" hidden data-i18n="SettingsVocabularyHelp">One word or phrase per line: names, brands, terms and abbreviations as they should be spelled. The list helps recognition in all three modes; it does not replace text. It is sent to Google with every recording, and on the free tier Google may use it to improve its products. Saved when you leave the field or press Ctrl+Enter; applies from the next recording. Up to 1000 terms; up to 100 usually work best.</div>
+              </div>
+              <textarea id="vocabulary-text" class="settings-textarea" rows="6" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="vocabulary-notice vocabulary-error"></textarea>
+              <p class="settings-vocabulary-notice" id="vocabulary-notice" role="status" aria-live="polite"></p>
+              <div class="error" id="vocabulary-error" role="alert" hidden></div>
             </div>
           </div>
+        </section>
 
-          <div class="settings-field">
-            <div class="settings-block-head">
-              <label class="settings-field-title" for="dictation-language-primary" data-i18n="SettingsDictationLanguageLabel">Dictation language</label>
-              <button type="button" class="settings-help" aria-label="Help: dictation language" data-i18n-aria-label="SettingsDictationLanguageHelpAria" aria-expanded="false" aria-controls="help-dictation-language" aria-describedby="help-dictation-language">?</button>
-              <div class="settings-help-panel" role="tooltip" id="help-dictation-language" hidden data-i18n="SettingsDictationLanguageHelp">Auto-detect suits most cases. If you dictate in one language, choose it: Gemini gets a hint that helps it recognize speech more accurately. Add a second language if you mix two, for example Russian speech with English terms. Dictate in the language you chose.</div>
-            </div>
-            <div class="settings-dictation-languages">
-              <select class="settings-device-select" id="dictation-language-primary"></select>
-              <select class="settings-device-select" id="dictation-language-secondary" aria-label="Second dictation language" data-i18n-aria-label="SettingsDictationLanguageSecondAria" hidden></select>
-            </div>
+        <section class="settings-panel" id="panel-providers" role="tabpanel" aria-labelledby="tab-providers" tabindex="-1" hidden>
+          <div class="settings-block-head">
+            <h2 class="settings-block-title" data-i18n="SettingsProvidersTab">Providers</h2>
+            <button type="button" class="settings-help" aria-label="Help: providers" data-i18n-aria-label="SettingsProvidersHelpAria" aria-expanded="false" aria-controls="help-providers" aria-describedby="help-providers">?</button>
+            <div class="settings-help-panel" role="tooltip" id="help-providers" hidden data-i18n="SettingsProvidersHelp">Speech recognition services and their settings. Keys and addresses are kept in the protected Windows key store. The provider you dictate with is chosen in “Recognition”.</div>
           </div>
+          <p class="notice" id="providers-empty" role="status" data-i18n="SettingsProvidersEmpty" hidden>To dictate, apply Gemini keys or add and apply an OpenAI-compatible connection.</p>
 
-          <div class="error" id="general-error" role="alert" hidden></div>
+          <article class="connection-card" id="gemini-card" tabindex="-1" aria-labelledby="gemini-title">
+            <div class="connection-card-head">
+              <!-- i18n-ignore-next: product name -->
+              <h3 id="gemini-title">Gemini <span class="connection-kind" data-i18n="SettingsProvidersGeminiKind">· Google API</span></h3>
+              <button type="button" class="settings-help" aria-label="Help: key list" data-i18n-aria-label="SettingsKeysHelpAria" aria-expanded="false" aria-controls="help-keys-list" aria-describedby="help-keys-list">?</button>
+              <div class="settings-help-panel" role="tooltip" id="help-keys-list" hidden data-i18n="SettingsKeysListHelp">One key per line. Keys are kept in the protected Windows key store; you can view them only here using “Show keys”.</div>
+              <span class="connection-status" id="gemini-status"></span>
+            </div>
+            <p class="settings-summary" id="keys-summary"></p>
+            <div class="error" id="keys-error" role="alert" hidden></div>
 
+            <div class="settings-actions">
+              <button type="button" class="settings-button" id="keys-reveal" data-i18n="SettingsRevealKeys">Show keys</button>
+              <button type="button" class="settings-button settings-primary" id="keys-apply" data-i18n="SettingsApplyKeys">Apply keys</button>
+              <button type="button" class="settings-button" id="keys-clear" data-i18n="SettingsClearList">Clear list</button>
+              <button type="button" class="settings-button" id="keys-check" data-i18n="SettingsCheckKeys">Check keys</button>
+              <button type="button" class="settings-help" aria-label="Help: key actions" data-i18n-aria-label="SettingsKeyActionsHelpAria" aria-expanded="false" aria-controls="help-keys-actions" aria-describedby="help-keys-actions">?</button>
+              <div class="settings-help-panel" role="tooltip" id="help-keys-actions" hidden data-i18n="SettingsKeysActionsHelp">“Apply keys” saves the list; “Clear list” only changes the draft. “Check keys” checks API access, not quota or recognition quality. Removing all keys requires confirmation.</div>
+            </div>
+
+            <div class="settings-editor" id="keys-editor" hidden>
+              <div class="settings-block-head">
+                <label class="settings-editor-label" for="keys-text" id="keys-editor-label" data-i18n="SettingsKeysListLabel">Key list</label>
+              </div>
+              <textarea id="keys-text" class="settings-textarea" rows="8" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="keys-editor-help"></textarea>
+              <p class="hint" id="keys-editor-help"></p>
+            </div>
+
+            <p class="settings-summary" id="keys-check-summary" role="status" aria-live="polite"></p>
+            <ul class="settings-results" id="keys-check-results" aria-label="Key check results" data-i18n-aria-label="SettingsCheckResultsAria" hidden></ul>
+          </article>
+
+          <div id="connection-list"></div>
+          <button type="button" class="settings-button connection-add" id="connection-add" data-i18n="SettingsProvidersAddConnection">+ Add OpenAI-compatible connection</button>
+        </section>
+
+        <section class="settings-panel" id="panel-general" role="tabpanel" aria-labelledby="tab-general" tabindex="-1" hidden>
           <div class="settings-field">
             <div class="settings-check-row">
               <input type="checkbox" id="mute-during-recording">
@@ -121,44 +194,12 @@
 
           <div class="settings-field">
             <div class="settings-block-head">
-              <label class="settings-field-title" for="vocabulary-text" data-i18n="SettingsVocabularyLabel">Custom vocabulary</label>
-              <button type="button" class="settings-help" aria-label="Help: custom vocabulary" data-i18n-aria-label="SettingsVocabularyHelpAria" aria-expanded="false" aria-controls="help-vocabulary" aria-describedby="help-vocabulary">?</button>
-              <div class="settings-help-panel" role="tooltip" id="help-vocabulary" hidden data-i18n="SettingsVocabularyHelp">One word or phrase per line: names, brands, terms and abbreviations as they should be spelled. The list helps recognition in all three modes; it does not replace text. It is sent to Google with every recording, and on the free tier Google may use it to improve its products. Saved when you leave the field or press Ctrl+Enter; applies from the next recording. Up to 1000 terms; up to 100 usually work best.</div>
+              <h2 class="settings-block-title" data-i18n="SettingsRecognitionLabTitle">Laboratory</h2>
+              <button type="button" class="settings-help" aria-label="Help: laboratory" data-i18n-aria-label="SettingsRecognitionLabHelpAria" aria-expanded="false" aria-controls="help-lab" aria-describedby="help-lab">?</button>
+              <div class="settings-help-panel" role="tooltip" id="help-lab" hidden data-i18n="SettingsRecognitionLabHelp">One recording, the results of every applied provider side by side: the three Gemini modes and each applied connection, whichever provider you dictate with. One recording uses a request to every provider shown. Unavailable during dictation.</div>
             </div>
-            <textarea id="vocabulary-text" class="settings-textarea" rows="6" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="vocabulary-notice vocabulary-error"></textarea>
-            <p class="settings-vocabulary-notice" id="vocabulary-notice" role="status" aria-live="polite"></p>
-            <div class="error" id="vocabulary-error" role="alert" hidden></div>
+            <button type="button" class="settings-button settings-lab-button" id="action-lab" data-i18n="SettingsRecognitionLabOpen">Open laboratory</button>
           </div>
-        </section>
-
-        <section class="settings-panel" id="panel-keys" role="tabpanel" aria-labelledby="tab-keys" tabindex="-1" hidden>
-          <div class="settings-block-head">
-            <h2 class="settings-block-title" data-i18n="SettingsKeysTab">API keys</h2>
-            <button type="button" class="settings-help" aria-label="Help: key list" data-i18n-aria-label="SettingsKeysHelpAria" aria-expanded="false" aria-controls="help-keys-list" aria-describedby="help-keys-list">?</button>
-            <div class="settings-help-panel" role="tooltip" id="help-keys-list" hidden data-i18n="SettingsKeysListHelp">One key per line. Keys are kept in the protected Windows key store; you can view them only here using “Show keys”.</div>
-          </div>
-          <p class="settings-summary" id="keys-summary"></p>
-          <div class="error" id="keys-error" role="alert" hidden></div>
-
-          <div class="settings-actions">
-            <button type="button" class="settings-button" id="keys-reveal" data-i18n="SettingsRevealKeys">Show keys</button>
-            <button type="button" class="settings-button settings-primary" id="keys-apply" data-i18n="SettingsApplyKeys">Apply keys</button>
-            <button type="button" class="settings-button" id="keys-clear" data-i18n="SettingsClearList">Clear list</button>
-            <button type="button" class="settings-button" id="keys-check" data-i18n="SettingsCheckKeys">Check keys</button>
-            <button type="button" class="settings-help" aria-label="Help: key actions" data-i18n-aria-label="SettingsKeyActionsHelpAria" aria-expanded="false" aria-controls="help-keys-actions" aria-describedby="help-keys-actions">?</button>
-            <div class="settings-help-panel" role="tooltip" id="help-keys-actions" hidden data-i18n="SettingsKeysActionsHelp">“Apply keys” saves the list; “Clear list” only changes the draft. “Check keys” checks API access, not quota or recognition quality. Removing all keys requires confirmation.</div>
-          </div>
-
-          <div class="settings-editor" id="keys-editor" hidden>
-            <div class="settings-block-head">
-              <label class="settings-editor-label" for="keys-text" id="keys-editor-label" data-i18n="SettingsKeysListLabel">Key list</label>
-            </div>
-            <textarea id="keys-text" class="settings-textarea" rows="8" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="keys-editor-help"></textarea>
-            <p class="hint" id="keys-editor-help"></p>
-          </div>
-
-          <p class="settings-summary" id="keys-check-summary" role="status" aria-live="polite"></p>
-          <ul class="settings-results" id="keys-check-results" aria-label="Key check results" data-i18n-aria-label="SettingsCheckResultsAria" hidden></ul>
         </section>
 
         <section class="settings-panel" id="panel-history" role="tabpanel" aria-labelledby="tab-history" tabindex="-1" hidden>
@@ -180,6 +221,7 @@
 
     <footer class="settings-foot">
       <div class="settings-foot-status">
+        <div class="error" id="general-error" role="alert" hidden></div>
         <span class="status" id="status" role="status" aria-live="polite" data-i18n="SettingsLoading">Loading settings…</span>
         <p class="settings-partial" id="partial-warning" hidden></p>
       </div>
@@ -204,5 +246,156 @@
       <button type="button" class="settings-button settings-primary" id="dialog-confirm-ok" data-i18n="SettingsContinue">Continue</button>
     </div>
   </dialog>
+  <template id="connection-template">
+    <article class="connection-card" tabindex="-1">
+      <div class="connection-card-head">
+        <h3 data-part="heading"><span data-part="title"></span> <span class="connection-kind" data-i18n="SettingsConnectionKind">· OpenAI-compatible</span></h3>
+        <span class="connection-status" data-part="status"></span>
+      </div>
+              <div class="connection-field">
+                <div class="settings-block-head">
+                  <label class="settings-field-title" data-label="name" data-i18n="SettingsConnectionName">Name</label>
+                  <button type="button" class="settings-help" aria-label="Help: name" data-i18n-aria-label="SettingsConnectionNameHelpAria" aria-expanded="false" data-help="name">?</button>
+                  <div class="settings-help-panel" role="tooltip" data-help-panel="name" hidden data-i18n="SettingsConnectionNameHelp">How the connection is named in the provider list, on the recording overlay, in history and in the laboratory. Names do not repeat.</div>
+                </div>
+                <input type="text" class="settings-input" data-field="name" autocomplete="off" autocapitalize="off" spellcheck="false" aria-required="true">
+                <p class="connection-error" role="alert" data-error="name" hidden></p>
+              </div>
+              <div class="connection-field">
+                <div class="settings-block-head">
+                  <label class="settings-field-title" data-label="transcription_url" data-i18n="SettingsConnectionUrl">Transcription endpoint</label>
+                  <button type="button" class="settings-help" aria-label="Help: transcription endpoint" data-i18n-aria-label="SettingsConnectionUrlHelpAria" aria-expanded="false" data-help="transcription_url">?</button>
+                  <div class="settings-help-panel" role="tooltip" data-help-panel="transcription_url" hidden data-i18n="SettingsConnectionUrlHelp">The full address Speechek sends the recording to. Only https; http only for addresses on this computer (localhost). Speechek sends POST multipart/form-data: file (WAV, PCM 16-bit, 16 kHz, mono), model, language (if a language is chosen), prompt (if filled in) and response_format=json. It expects a JSON answer with the recognized text in the text field.</div>
+                </div>
+                <input type="text" class="settings-input" data-field="transcription_url" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url" aria-required="true">
+                <p class="connection-error" role="alert" data-error="transcription_url" hidden></p>
+              </div>
+              <div class="connection-field">
+                <div class="settings-block-head">
+                  <span class="settings-field-title" data-label="key" data-i18n="SettingsConnectionKey">API key</span>
+                  <button type="button" class="settings-help" aria-label="Help: API key" data-i18n-aria-label="SettingsConnectionKeyHelpAria" aria-expanded="false" data-help="key">?</button>
+                  <div class="settings-help-panel" role="tooltip" data-help-panel="key" hidden data-i18n="SettingsConnectionKeyHelp">One key for every address of this connection. Windows keeps it encrypted; you can view it only here with “Show”.</div>
+                </div>
+                <div class="connection-key" role="group" data-part="key-group">
+                  <span class="connection-key-value" data-part="key-saved" data-i18n="SettingsConnectionKeySaved">•••• saved</span>
+                  <span class="connection-key-value connection-key-shown" data-part="key-shown" hidden></span>
+                  <input type="password" class="settings-input" data-field="key" autocomplete="off" autocapitalize="off" spellcheck="false" hidden>
+                  <button type="button" class="settings-button" data-action="key-show"></button>
+                  <button type="button" class="settings-button" data-action="key-replace" data-i18n="SettingsConnectionKeyReplace">Replace</button>
+                  <button type="button" class="settings-button" data-action="key-cancel" data-i18n="SettingsConnectionKeyCancel" hidden>Cancel replacement</button>
+                </div>
+                <p class="connection-error" role="alert" data-error="key" hidden></p>
+              </div>
+              <div class="connection-field">
+                <div class="settings-block-head">
+                  <label class="settings-field-title" data-label="model" data-i18n="SettingsConnectionModel">Transcription model</label>
+                  <button type="button" class="settings-help" aria-label="Help: transcription model" data-i18n-aria-label="SettingsConnectionModelHelpAria" aria-expanded="false" data-help="model">?</button>
+                  <div class="settings-help-panel" role="tooltip" data-help-panel="model" hidden data-i18n="SettingsConnectionModelHelp">The model that recognizes speech. “Get models” loads the list from the model list endpoint. If the model you need is not listed, type its name.</div>
+                </div>
+                <div class="connection-row">
+                  <div class="combo-wrap">
+                    <input type="text" class="settings-input" data-field="model" autocomplete="off" autocapitalize="off" spellcheck="false" aria-required="true">
+                    <button type="button" class="combo-toggle" data-combo-toggle="model" tabindex="-1" aria-label="Show server models" data-i18n-aria-label="SettingsConnectionModelsToggle" hidden>▾</button>
+                    <ul class="combo-list" role="listbox" data-combo-list="model" aria-label="Server models" data-i18n-aria-label="SettingsConnectionModelsList" hidden></ul>
+                  </div>
+                  <button type="button" class="settings-button" data-action="models" data-i18n="SettingsConnectionGetModels">Get models</button>
+                </div>
+                <p class="connection-state" role="status" aria-live="polite" data-part="models-state"></p>
+                <p class="connection-error" role="alert" data-error="model" hidden></p>
+              </div>
+              <div class="connection-field">
+                <div class="settings-block-head">
+                  <label class="settings-field-title" data-label="language" data-i18n="SettingsConnectionLanguage">Language</label>
+                  <button type="button" class="settings-help" aria-label="Help: language" data-i18n-aria-label="SettingsConnectionLanguageHelpAria" aria-expanded="false" data-help="language">?</button>
+                  <div class="settings-help-panel" role="tooltip" data-help-panel="language" hidden data-i18n="SettingsConnectionLanguageHelp">The language of speech. With “Auto” the server detects it. A chosen language is sent as its code (ru, en…) in the language parameter. Some servers do not accept this parameter: then keep “Auto”.</div>
+                </div>
+                <select class="settings-device-select" data-field="language"></select>
+                <p class="connection-error" role="alert" data-error="language" hidden></p>
+              </div>
+              <div class="connection-field">
+                <div class="settings-block-head">
+                  <label class="settings-field-title" data-label="prompt" data-i18n="SettingsConnectionPrompt">Transcription prompt</label>
+                  <button type="button" class="settings-help" aria-label="Help: transcription prompt" data-i18n-aria-label="SettingsConnectionPromptHelpAria" aria-expanded="false" data-help="prompt">?</button>
+                  <div class="settings-help-panel" role="tooltip" data-help-panel="prompt" hidden data-i18n="SettingsConnectionPromptHelp">Text sent to the recognition model in the prompt parameter. The model treats it as context: list names and terms as they should be spelled or give a style example. It is not a strict vocabulary: the model may still spell a word differently. Some servers ignore it.</div>
+                </div>
+                <textarea class="settings-textarea connection-textarea" rows="3" data-field="prompt" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+                <p class="connection-error" role="alert" data-error="prompt" hidden></p>
+              </div>
+              <div class="connection-field">
+                <div class="settings-check-row">
+                  <input type="checkbox" data-field="cleanup.enabled">
+                  <label data-label="cleanup.enabled" data-i18n="SettingsConnectionCleanup">Clean up text with a chat model</label>
+                  <button type="button" class="settings-help" aria-label="Help: text cleanup" data-i18n-aria-label="SettingsConnectionCleanupHelpAria" aria-expanded="false" data-help="cleanup.enabled">?</button>
+                  <div class="settings-help-panel" role="tooltip" data-help-panel="cleanup.enabled" hidden data-i18n="SettingsConnectionCleanupHelp">After recognition Speechek sends the text to a chat model in a second request and inserts its answer: without filler words, with punctuation. This adds a few seconds to each dictation. You can change the instruction and add terms with the spelling you need to it.</div>
+                </div>
+              </div>
+              <div class="connection-cleanup" data-part="cleanup" hidden>
+              <div class="connection-field">
+                <div class="settings-block-head">
+                  <label class="settings-field-title" data-label="cleanup.chat_url" data-i18n="SettingsConnectionChatUrl">Chat model endpoint</label>
+                  <button type="button" class="settings-help" aria-label="Help: chat model endpoint" data-i18n-aria-label="SettingsConnectionChatUrlHelpAria" aria-expanded="false" data-help="cleanup.chat_url">?</button>
+                  <div class="settings-help-panel" role="tooltip" data-help-panel="cleanup.chat_url" hidden data-i18n="SettingsConnectionChatUrlHelp">The full address of the chat model used for cleanup. It is filled in from the transcription endpoint (…/chat/completions); change it if the server uses another path. The key is shared, so the address must be on the same server.</div>
+                </div>
+                <input type="text" class="settings-input" data-field="cleanup.chat_url" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url" aria-required="true">
+                <p class="connection-error" role="alert" data-error="cleanup.chat_url" hidden></p>
+              </div>
+              <div class="connection-field">
+                <div class="settings-block-head">
+                  <label class="settings-field-title" data-label="cleanup.model" data-i18n="SettingsConnectionCleanupModel">Cleanup model</label>
+                  <button type="button" class="settings-help" aria-label="Help: cleanup model" data-i18n-aria-label="SettingsConnectionCleanupModelHelpAria" aria-expanded="false" data-help="cleanup.model">?</button>
+                  <div class="settings-help-panel" role="tooltip" data-help-panel="cleanup.model" hidden data-i18n="SettingsConnectionCleanupModelHelp">The chat model that cleans up the text. Choose it from the server list or type its name.</div>
+                </div>
+                <div class="connection-row">
+                  <div class="combo-wrap">
+                    <input type="text" class="settings-input" data-field="cleanup.model" autocomplete="off" autocapitalize="off" spellcheck="false" aria-required="true">
+                    <button type="button" class="combo-toggle" data-combo-toggle="cleanup.model" tabindex="-1" aria-label="Show server models" data-i18n-aria-label="SettingsConnectionModelsToggle" hidden>▾</button>
+                    <ul class="combo-list" role="listbox" data-combo-list="cleanup.model" aria-label="Server models" data-i18n-aria-label="SettingsConnectionModelsList" hidden></ul>
+                  </div>
+                </div>
+                <p class="connection-error" role="alert" data-error="cleanup.model" hidden></p>
+              </div>
+              <div class="connection-field">
+                <div class="settings-block-head">
+                  <label class="settings-field-title" data-label="cleanup.instruction" data-i18n="SettingsConnectionInstruction">Cleanup instruction</label>
+                  <button type="button" class="settings-help" aria-label="Help: cleanup instruction" data-i18n-aria-label="SettingsConnectionInstructionHelpAria" aria-expanded="false" data-help="cleanup.instruction">?</button>
+                  <div class="settings-help-panel" role="tooltip" data-help-panel="cleanup.instruction" hidden data-i18n="SettingsConnectionInstructionHelp">What Speechek asks the chat model to do. “Restore default” brings back the original text. You can add terms with the spelling you need: the chat model will correct them in the text.</div>
+                </div>
+                <textarea class="settings-textarea connection-textarea" rows="5" data-field="cleanup.instruction" spellcheck="false" autocomplete="off" autocapitalize="off" aria-required="true"></textarea>
+                <div class="settings-actions connection-inline-actions">
+                  <button type="button" class="settings-button" data-action="reset-instruction" data-i18n="SettingsConnectionResetInstruction">Restore default</button>
+                </div>
+                <p class="connection-error" role="alert" data-error="cleanup.instruction" hidden></p>
+              </div>
+              </div>
+              <details class="connection-advanced" data-part="advanced">
+                <summary data-i18n="SettingsConnectionAdvanced">Advanced</summary>
+              <div class="connection-field">
+                <div class="settings-block-head">
+                  <label class="settings-field-title" data-label="models_url" data-i18n="SettingsConnectionModelsUrl">Model list endpoint</label>
+                  <button type="button" class="settings-help" aria-label="Help: model list endpoint" data-i18n-aria-label="SettingsConnectionModelsUrlHelpAria" aria-expanded="false" data-help="models_url">?</button>
+                  <div class="settings-help-panel" role="tooltip" data-help-panel="models_url" hidden data-i18n="SettingsConnectionModelsUrlHelp">The address of the model list. It is filled in from the transcription endpoint (…/models); change it if the server uses another path. “Check access” and “Get models” use it. The key is shared, so the address must be on the same server.</div>
+                </div>
+                <input type="text" class="settings-input" data-field="models_url" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url">
+                <p class="connection-error" role="alert" data-error="models_url" hidden></p>
+              </div>
+              <div class="connection-field">
+                <div class="settings-block-head">
+                  <label class="settings-field-title" data-label="max_fragment_seconds" data-i18n="SettingsConnectionFragment">Maximum fragment length, s</label>
+                  <button type="button" class="settings-help" aria-label="Help: maximum fragment length" data-i18n-aria-label="SettingsConnectionFragmentHelpAria" aria-expanded="false" data-help="max_fragment_seconds">?</button>
+                  <div class="settings-help-panel" role="tooltip" data-help-panel="max_fragment_seconds" hidden data-i18n="SettingsConnectionFragmentHelp">Some servers accept recordings no longer than a certain number of seconds. If yours does, enter that number: Speechek will cut a long recording at pauses into fragments no longer than this, recognize them one by one and join the text. Empty: the recording is sent whole.</div>
+                </div>
+                <input type="number" class="settings-input connection-number" data-field="max_fragment_seconds" min="10" max="600" step="1" inputmode="numeric" autocomplete="off">
+                <p class="connection-error" role="alert" data-error="max_fragment_seconds" hidden></p>
+              </div>
+              </details>
+              <div class="settings-actions connection-actions">
+                <button type="button" class="settings-button" data-action="check" data-i18n="SettingsConnectionCheck">Check access</button>
+                <button type="button" class="settings-button settings-primary" data-action="apply" data-i18n="SettingsConnectionApply">Apply</button>
+                <button type="button" class="settings-button settings-danger" data-action="delete" data-i18n="SettingsConnectionDelete">Delete connection</button>
+              </div>
+              <p class="connection-state" role="status" aria-live="polite" data-part="state"></p>
+              <p class="error" role="alert" data-part="error" hidden></p>
+    </article>
+  </template>
 </body>
 </html>

@@ -49,9 +49,9 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::protocol::Message as UpstreamMessage;
 
-use crate::backend::{redact, redact_ui};
+use crate::backend::{redact, redact_string, redact_ui, redact_value, snapshot_keys};
 #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
-use crate::backend::{diagnostic_bytes, diagnostic_json, diagnostic_text};
+use crate::backend::{diagnostic_json, diagnostic_text};
 use crate::i18n::{render, Language, MessageId, UiMessage};
 use crate::provider::Provider;
 #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
@@ -62,6 +62,7 @@ use crate::diagnostics::{
     RequestTrace, RotateReason, SendKind, UpstreamKind,
 };
 use crate::secrets::{KeyRing, SecretKey};
+use crate::settings::RuntimeSnapshot;
 
 /* -------------------------------------------------------------------------- */
 /* Contract                                                                   */
@@ -718,14 +719,7 @@ fn note_upstream_frame(state: &Relay, raw: &str) {
 /// bytes as a whole are not text and must not be offered as if they were.
 #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
 fn note_undecodable_frame(state: &Relay, bytes: &[u8]) {
-    let Some(trace) = state.trace.as_ref() else {
-        return;
-    };
-    trace.content(
-        ContentKind::LiveMessage,
-        ContentFormat::Json,
-        opaque_bytes_record("binary", bytes, state.ring.keys()),
-    );
+    note_opaque_frame(state, "binary", bytes);
 }
 
 /// One control frame's payload, archived as its own kind: a `ping`/`pong`
@@ -734,33 +728,19 @@ fn note_undecodable_frame(state: &Relay, bytes: &[u8]) {
 /// frame. Observing it never sends anything back.
 #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
 fn note_control_frame(state: &Relay, kind: &str, payload: &[u8]) {
-    let Some(trace) = state.trace.as_ref() else {
-        return;
-    };
-    trace.content(
-        ContentKind::LiveMessage,
-        ContentFormat::Json,
-        opaque_bytes_record(kind, payload, state.ring.keys()),
-    );
+    note_opaque_frame(state, kind, payload);
 }
 
-/// The one shape every byte-carrying observation uses: the frame's kind, the
-/// transport encoding and the redacted bytes as base64, with the original
-/// length beside them. The bytes are redacted before they are encoded, so a key
-/// that was valid UTF-8 inside them is masked while an octet that is not text
-/// at all survives exactly. The record is serialized directly - never put
-/// through the JSON redactor a second time, which could mask an encoded span by
-/// coincidence.
 #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
-fn opaque_bytes_record(kind: &str, bytes: &[u8], keys: &[Arc<SecretKey>]) -> String {
-    let safe = diagnostic_bytes(bytes, keys);
-    json!({
-        "frame": kind,
-        "encoding": "base64",
-        "data": base64::engine::general_purpose::STANDARD.encode(safe.as_ref()),
-        "bytes": bytes.len(),
-    })
-    .to_string()
+fn note_opaque_frame(state: &Relay, kind: &str, bytes: &[u8]) {
+    if let Some(trace) = state.trace.as_ref() {
+        trace.opaque_content(ContentKind::LiveMessage, bytes, state.ring.keys(), |data| json!({
+            "frame": kind,
+            "encoding": "base64",
+            "data": data,
+            "bytes": bytes.len(),
+        }));
+    }
 }
 
 /// One message the relay wrote to the browser, archived as the exact JSON text
@@ -896,7 +876,7 @@ enum ClientFrame {
 /// Where the relay's client side comes from: the browser's WebSocket, or the
 /// saved-audio replay that stands in for it.
 enum ClientSocket<'a> {
-    Browser(WebSocket),
+    Browser(WebSocket, Arc<RuntimeSnapshot>),
     Playback(Playback<'a>),
 }
 
@@ -906,7 +886,7 @@ impl<'a> ClientSocket<'a> {
     /// `ready` and for the terminal message.
     async fn recv(&mut self) -> Option<ClientFrame> {
         match self {
-            Self::Browser(socket) => match socket.recv().await {
+            Self::Browser(socket, _) => match socket.recv().await {
                 Some(Ok(message)) => Some(ClientFrame::Browser(message)),
                 Some(Err(_)) => Some(ClientFrame::Failed),
                 None => None,
@@ -920,7 +900,7 @@ impl<'a> ClientSocket<'a> {
     /// never serialized.
     async fn send(&mut self, payload: &Value) -> Result<(), axum::Error> {
         match self {
-            Self::Browser(socket) => {
+            Self::Browser(socket, _) => {
                 socket.send(ClientMessage::text(payload.to_string())).await
             }
             Self::Playback(playback) => {
@@ -931,7 +911,7 @@ impl<'a> ClientSocket<'a> {
     }
 
     async fn close(&mut self, frame: Option<CloseFrame>) {
-        if let Self::Browser(socket) = self {
+        if let Self::Browser(socket, _) = self {
             let _ = socket.send(ClientMessage::Close(frame)).await;
         }
     }
@@ -1091,13 +1071,14 @@ pub async fn serve(
     socket: WebSocket,
     provider: Arc<Provider>,
     key: Arc<SecretKey>,
-    ring: Arc<KeyRing>,
-    vocabulary: Arc<[String]>,
-    languages: Arc<[String]>,
+    snapshot: Arc<RuntimeSnapshot>,
     #[cfg(all(debug_assertions, feature = "dev-diagnostics"))] trace: Option<RequestTrace>,
 ) {
+    let ring = Arc::clone(&snapshot.keys);
+    let vocabulary = Arc::clone(&snapshot.settings.custom_vocabulary);
+    let languages = Arc::clone(&snapshot.settings.dictation_languages);
     let _ = run(
-        ClientSocket::Browser(socket),
+        ClientSocket::Browser(socket, snapshot),
         &provider,
         key,
         ring,
@@ -1256,7 +1237,7 @@ async fn run<'a>(
         // browser socket keeps its existing held behavior unchanged.
         let playback_closing = match &client {
             ClientSocket::Playback(_) => state.activity == ActivityPhase::Closing,
-            ClientSocket::Browser(_) => false,
+            ClientSocket::Browser(..) => false,
         };
         let event = tokio::select! {
             frame = client.recv(), if !playback_closing => Event::Client(frame),
@@ -1893,7 +1874,7 @@ async fn handle_upstream_message(
     if message.get("setupComplete").is_some() {
         state.ready_at = None;
         state.upstream_ready = true;
-        write_client(socket, state, &json!({ "type": "ready" })).await;
+        write_client(socket, state, json!({ "type": "ready" })).await;
         open_activity(upstream, state).await;
         flush_audio_queue(upstream, state).await;
         if state.end_requested {
@@ -1930,7 +1911,7 @@ async fn handle_upstream_message(
             write_client(
                 socket,
                 state,
-                &json!({ "type": "interim", "text": interim }),
+                json!({ "type": "interim", "text": interim }),
             )
             .await;
         }
@@ -1939,7 +1920,7 @@ async fn handle_upstream_message(
             write_client(
                 socket,
                 state,
-                &json!({ "type": "final", "text": final_text }),
+                json!({ "type": "final", "text": final_text }),
             )
             .await;
             state.pending_speech = false;
@@ -2345,7 +2326,7 @@ async fn fail(
     write_client(
         socket,
         state,
-        &json!({ "type": "error", "message": safe, "ui": ui }),
+        json!({ "type": "error", "message": safe, "ui": ui }),
     )
     .await;
     finish(socket, upstream, state).await;
@@ -2360,7 +2341,7 @@ async fn finish(socket: &mut ClientSocket<'_>, upstream: &mut Option<Upstream>, 
     note_terminal(state, Outcome::Success);
     state.done = true;
     state.clear_timers();
-    write_client(socket, state, &json!({ "type": "done" })).await;
+    write_client(socket, state, json!({ "type": "done" })).await;
     close_upstream(upstream).await;
     socket
         .close(Some(CloseFrame {
@@ -2399,10 +2380,22 @@ async fn close_upstream(upstream: &mut Option<Upstream>) {
 /// transformation between the provider's message and what the browser receives
 /// - a filtered interim, a promoted final, a mapped error - is visible next to
 /// the frame it came from.
-async fn write_client(socket: &mut ClientSocket<'_>, state: &Relay, payload: &Value) {
+async fn write_client(socket: &mut ClientSocket<'_>, state: &Relay, mut payload: Value) {
+    if let ClientSocket::Browser(_, snapshot) = socket {
+        // Static wire fields are never edited; only recognized text and error
+        // data can carry material echoed from upstream.
+        for field in ["text", "message"] {
+            if let Some(Value::String(text)) = payload.get_mut(field) {
+                redact_string(text, snapshot_keys(snapshot));
+            }
+        }
+        if let Some(args) = payload.pointer_mut("/ui/args") {
+            redact_value(args, snapshot_keys(snapshot));
+        }
+    }
     #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
-    note_browser_message(state, payload);
-    if let Err(error) = socket.send(payload).await {
+    note_browser_message(state, &payload);
+    if let Err(error) = socket.send(&payload).await {
         #[cfg(all(debug_assertions, feature = "dev-diagnostics"))]
         note_transport_error(state, &crate::provider::transport_chain_text(&error));
         warn(
@@ -2650,7 +2643,7 @@ mod relay_tests {
     use tokio_tungstenite::tungstenite::Message as WsMessage;
 
     use crate::diagnostics::{
-        Diagnostics, Mode as DiagMode, Owner, Policy, Route, SessionKey,
+        Diagnostics, Mode as DiagMode, Owner, Policy, Route, SessionKey, OPAQUE_FIXTURE_CONNECTION_KEY,
     };
 
     /// One synthetic key. It is a constant of the test, not a secret of any
@@ -2826,20 +2819,32 @@ mod relay_tests {
             .expect("a loopback port");
         let port = listener.local_addr().expect("an address").port();
         let serve_key = Arc::clone(&key);
-        let serve_ring = Arc::clone(&ring);
-        let serve_vocabulary = vocabulary;
+        let snapshot = Arc::new(RuntimeSnapshot {
+            settings: crate::settings::Settings {
+                hotkey: "F2".to_owned(),
+                mode: "live".to_owned(),
+                provider: "gemini".to_owned(),
+                mute_during_recording: false,
+                input_device: None,
+                language: Language::En,
+                custom_vocabulary: vocabulary,
+                dictation_languages: Arc::default(),
+                history_limit: crate::settings::DEFAULT_HISTORY_LIMIT,
+            },
+            keys: Arc::clone(&ring),
+            connections: Arc::default(),
+            revision: 1,
+        });
         let app = axum::Router::new().route(
             "/api/live",
             axum::routing::any(move |upgrade: axum::extract::ws::WebSocketUpgrade| {
                 let provider = Arc::clone(&provider);
                 let key = Arc::clone(&serve_key);
-                let ring = Arc::clone(&serve_ring);
-                let vocabulary = Arc::clone(&serve_vocabulary);
+                let snapshot = Arc::clone(&snapshot);
                 let trace = trace.clone();
                 async move {
                     upgrade.on_upgrade(move |socket| async move {
-                        serve(socket, provider, key, ring, vocabulary, Arc::default(), trace)
-                            .await;
+                        serve(socket, provider, key, snapshot, trace).await;
                     })
                 }
             }),
@@ -4044,12 +4049,14 @@ mod relay_tests {
     async fn a_non_utf8_upstream_frame_is_archived_as_its_exact_bytes() {
         let root = scratch("binary-bytes");
         let (diagnostics, trace) = take(&root);
+        trace.remember_opaque_fixture_connection();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("a loopback port");
         let upstream_port = listener.local_addr().expect("an address").port();
         let mut payload = format!("{{\"raw\":\"{SYNTHETIC_KEY}\"").into_bytes();
         payload.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x80]);
+        payload.extend_from_slice(OPAQUE_FIXTURE_CONNECTION_KEY.as_bytes());
         let answer = payload.clone();
         tokio::spawn(async move {
             let Ok((stream, _)) = listener.accept().await else {
@@ -4105,18 +4112,18 @@ mod relay_tests {
             .decode(envelope["data"].as_str().expect("the encoded bytes"))
             .expect("valid base64");
         let expected = {
-            let mut expected = format!("{{\"raw\":\"[redacted]\"").into_bytes();
+            let mut expected = b"{\"raw\":\"[redacted]\"".to_vec();
             expected.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x80]);
+            expected.extend_from_slice(b"[redacted]");
             expected
         };
         assert_eq!(
             decoded, expected,
             "the exact bytes arrive, with only the key masked"
         );
-        assert!(
-            !String::from_utf8_lossy(&decoded).contains(SYNTHETIC_KEY),
-            "the key is not anywhere in the archived bytes"
-        );
+        for key in [SYNTHETIC_KEY, OPAQUE_FIXTURE_CONNECTION_KEY] {
+            assert!(!String::from_utf8_lossy(&decoded).contains(key));
+        }
         // The packet crossed the socket: the setup and this frame, once each.
         assert_eq!(
             counter(&records, "received_messages"),
@@ -4137,11 +4144,12 @@ mod relay_tests {
     async fn a_control_frame_payload_is_archived_as_bytes() {
         let root = scratch("ping-bytes");
         let (diagnostics, trace) = take(&root);
+        trace.remember_opaque_fixture_connection();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("a loopback port");
         let upstream_port = listener.local_addr().expect("an address").port();
-        let mut payload = SYNTHETIC_KEY.as_bytes().to_vec();
+        let mut payload = format!("{SYNTHETIC_KEY} {OPAQUE_FIXTURE_CONNECTION_KEY}").into_bytes();
         payload.extend_from_slice(&[0xFE, 0x01]);
         let answer = payload.clone();
         tokio::spawn(async move {
@@ -4199,7 +4207,7 @@ mod relay_tests {
             .decode(envelope["data"].as_str().expect("the encoded bytes"))
             .expect("valid base64");
         let expected = {
-            let mut expected = b"[redacted]".to_vec();
+            let mut expected = b"[redacted] [redacted]".to_vec();
             expected.extend_from_slice(&[0xFE, 0x01]);
             expected
         };
@@ -4207,10 +4215,9 @@ mod relay_tests {
             decoded, expected,
             "the payload arrives with only the key masked"
         );
-        assert!(
-            !String::from_utf8_lossy(&decoded).contains(SYNTHETIC_KEY),
-            "the key is not anywhere in the archived payload"
-        );
+        for key in [SYNTHETIC_KEY, OPAQUE_FIXTURE_CONNECTION_KEY] {
+            assert!(!String::from_utf8_lossy(&decoded).contains(key));
+        }
         assert_eq!(
             counter(&records, "received_messages"),
             Some(2),

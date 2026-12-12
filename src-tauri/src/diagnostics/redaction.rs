@@ -78,7 +78,7 @@ const CREDENTIAL_FRAGMENTS: [&[u8]; 5] = [
 /// keys stay borrowed handles: this function reads them and replaces nothing
 /// but the spans it finds.
 pub(crate) fn diagnostic_text(message: &str, keys: &[Arc<SecretKey>]) -> String {
-    redact_owned(message.to_owned(), keys)
+    redact_owned(message.to_owned(), borrowed_keys(keys))
 }
 
 /// The same boundary for a body that is a `serde_json` value. The caller keeps
@@ -86,16 +86,56 @@ pub(crate) fn diagnostic_text(message: &str, keys: &[Arc<SecretKey>]) -> String 
 /// cleaned as text: the rendering is what the writer would have written anyway,
 /// and no member of the caller's value is copied.
 pub(crate) fn diagnostic_json(value: &Value, keys: &[Arc<SecretKey>]) -> String {
-    redact_owned(value.to_string(), keys)
+    redact_owned(value.to_string(), borrowed_keys(keys))
+}
+
+/// Keep undecodable bytes intact and redact valid UTF-8 spans before encoding.
+/// A secret is valid UTF-8 and cannot straddle an invalid byte. Clean evidence
+/// borrows the original bytes.
+pub(super) fn diagnostic_bytes<'a, 'k>(
+    input: &'a [u8],
+    keys: impl Iterator<Item = &'k str> + Clone,
+) -> std::borrow::Cow<'a, [u8]> {
+    let mut output: Option<Vec<u8>> = None;
+    let mut at = 0;
+    while at < input.len() {
+        let (valid, invalid) = match std::str::from_utf8(&input[at..]) {
+            Ok(text) => (text, 0),
+            Err(error) => (
+                std::str::from_utf8(&input[at..at + error.valid_up_to()]).expect("validated UTF-8 prefix"),
+                error.error_len().unwrap_or(input.len() - at - error.valid_up_to()),
+            ),
+        };
+        let safe = diagnostic_fragment(valid, keys.clone());
+        if safe.as_bytes() != valid.as_bytes() {
+            let bytes = output.get_or_insert_with(|| {
+                let mut bytes = Vec::with_capacity(input.len());
+                bytes.extend_from_slice(&input[..at]);
+                bytes
+            });
+            bytes.extend_from_slice(safe.as_bytes());
+        } else if let Some(bytes) = output.as_mut() {
+            bytes.extend_from_slice(valid.as_bytes());
+        }
+        at += valid.len();
+        if let Some(bytes) = output.as_mut() {
+            bytes.extend_from_slice(&input[at..at + invalid]);
+        }
+        at += invalid;
+    }
+    output.map_or(std::borrow::Cow::Borrowed(input), std::borrow::Cow::Owned)
 }
 
 /// Opaque evidence may have many tiny UTF-8 spans. Borrow the clean ones rather
 /// than allocating a string for every byte run in a malformed frame.
-pub(crate) fn diagnostic_fragment<'a>(text: &'a str, keys: &[Arc<SecretKey>]) -> std::borrow::Cow<'a, str> {
+fn diagnostic_fragment<'a, 'k>(
+    text: &'a str,
+    keys: impl Iterator<Item = &'k str> + Clone,
+) -> std::borrow::Cow<'a, str> {
     if let Some(stripped) = strip_credential_fields(text) {
         return std::borrow::Cow::Owned(redact_owned(stripped, keys));
     }
-    if !needs_key_scan(text, keys) {
+    if !needs_key_scan(text, keys.clone()) {
         std::borrow::Cow::Borrowed(text)
     } else {
         std::borrow::Cow::Owned(redact_keys(text, keys))
@@ -107,12 +147,12 @@ pub(crate) fn diagnostic_fragment<'a>(text: &'a str, keys: &[Arc<SecretKey>]) ->
 /// A credential-named member is replaced whatever its value holds, so nothing
 /// under that name survives; numbers, flags and unrelated members are left
 /// alone, and a string that needs nothing keeps its own buffer.
-pub(crate) fn diagnostic_redact_value(value: &mut Value, keys: &[Arc<SecretKey>]) {
+pub(super) fn diagnostic_redact_value<'a>(value: &mut Value, keys: impl Iterator<Item = &'a str> + Clone) {
     match value {
         Value::String(text) => *text = redact_owned(std::mem::take(text), keys),
         Value::Array(items) => {
             for item in items {
-                diagnostic_redact_value(item, keys);
+                diagnostic_redact_value(item, keys.clone());
             }
         }
         Value::Object(members) => {
@@ -120,13 +160,13 @@ pub(crate) fn diagnostic_redact_value(value: &mut Value, keys: &[Arc<SecretKey>]
                 if credential_name(name) {
                     *nested = Value::String(REDACTED.to_owned());
                 } else {
-                    diagnostic_redact_value(nested, keys);
+                    diagnostic_redact_value(nested, keys.clone());
                 }
             }
-            if members.keys().any(|name| needs_key_scan(name, keys)) {
+            if members.keys().any(|name| needs_key_scan(name, keys.clone())) {
                 let original = std::mem::take(members);
                 for (name, nested) in original {
-                    let name = redact_owned(name, keys);
+                    let name = redact_owned(name, keys.clone());
                     members.insert(name, nested);
                 }
             }
@@ -137,11 +177,11 @@ pub(crate) fn diagnostic_redact_value(value: &mut Value, keys: &[Arc<SecretKey>]
 
 /// The boundary for a string the caller already owns: a string that holds
 /// nothing this module redacts is handed straight back.
-fn redact_owned(text: String, keys: &[Arc<SecretKey>]) -> String {
+pub(super) fn redact_owned<'a>(text: String, keys: impl Iterator<Item = &'a str> + Clone) -> String {
     if let Some(stripped) = strip_credential_fields(&text) {
         return redact_keys(&stripped, keys);
     }
-    if !needs_key_scan(&text, keys) {
+    if !needs_key_scan(&text, keys.clone()) {
         return text;
     }
     redact_keys(&text, keys)
@@ -229,8 +269,8 @@ fn credential_name(name: &str) -> bool {
 /// body that holds none keeps its own text. [`decoded_view`] returns `None`
 /// before allocating anything when the body spells no `%` or `\`, so a plain
 /// body is searched as it stands and never gets a copy or an atom map.
-fn redact_keys(text: &str, keys: &[Arc<SecretKey>]) -> String {
-    let needles = needles(keys);
+fn redact_keys<'a>(text: &str, keys: impl Iterator<Item = &'a str>) -> String {
+    let needles: Vec<_> = keys.filter(|key| !key.is_empty()).map(str::as_bytes).collect();
     if needles.is_empty() {
         return text.to_owned();
     }
@@ -252,23 +292,13 @@ fn redact_keys(text: &str, keys: &[Arc<SecretKey>]) -> String {
 /// and the body either carries the key as it stands or a byte that could begin
 /// one of its escape spellings. A body that shows neither is handed back
 /// without a copy, and an empty key list makes every body such a body.
-fn needs_key_scan(text: &str, keys: &[Arc<SecretKey>]) -> bool {
-    if !keys.iter().any(|key| !key.as_str().is_empty()) {
-        return false;
-    }
-    text.as_bytes().iter().any(|byte| matches!(*byte, b'%' | b'\\'))
-        || keys
-            .iter()
-            .any(|key| !key.as_str().is_empty() && text.contains(key.as_str()))
+fn needs_key_scan<'a>(text: &str, mut keys: impl Iterator<Item = &'a str>) -> bool {
+    let escaped = text.as_bytes().iter().any(|byte| matches!(*byte, b'%' | b'\\'));
+    keys.any(|key| !key.is_empty() && (escaped || text.contains(key)))
 }
 
-/// The configured keys as borrowed byte needles. An empty key is skipped: it
-/// would mark every position of every body.
-fn needles<'a>(keys: &'a [Arc<SecretKey>]) -> Vec<&'a [u8]> {
-    keys.iter()
-        .map(|key| key.as_str().as_bytes())
-        .filter(|needle| !needle.is_empty())
-        .collect()
+fn borrowed_keys(keys: &[Arc<SecretKey>]) -> impl Iterator<Item = &str> + Clone {
+    keys.iter().map(|key| key.as_str())
 }
 
 /// Every occurrence of every key in one view, non-overlapping per key.
@@ -626,7 +656,7 @@ mod tests {
 
     use serde_json::{json, Value};
 
-    use super::{diagnostic_json, diagnostic_redact_value, diagnostic_text};
+    use super::{borrowed_keys, diagnostic_json, diagnostic_redact_value, diagnostic_text};
     use crate::secrets::SecretKey;
 
     /// The key the review used, spelled in every form a carrier produces.
@@ -797,7 +827,7 @@ mod tests {
             "errors": {},
             "errorDetails": {},
         });
-        diagnostic_redact_value(&mut report, &[Arc::new(SecretKey::new(raw.to_owned()))]);
+        diagnostic_redact_value(&mut report, std::iter::once(raw));
         let stored = report["results"]["live"].as_str().expect("the result string");
         for form in [raw, escaped, percent] {
             assert!(!stored.contains(form), "{form} survived in {stored}");
@@ -815,7 +845,7 @@ mod tests {
                 "errorDetails": {},
             },
         });
-        diagnostic_redact_value(&mut value, &ring());
+        diagnostic_redact_value(&mut value, borrowed_keys(&ring()));
         let smart = value["result"]["results"]["smart"]
             .as_str()
             .expect("the result");

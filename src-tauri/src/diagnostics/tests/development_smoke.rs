@@ -636,6 +636,7 @@ fn snapshot() -> Arc<RuntimeSnapshot> {
         settings: Settings {
             hotkey: "F2".to_owned(),
             mode: "live".to_owned(),
+            provider: "gemini".to_owned(),
             mute_during_recording: false,
             input_device: None,
             language: Language::En,
@@ -652,6 +653,7 @@ fn snapshot() -> Arc<RuntimeSnapshot> {
                 .map(|key| Arc::new(SecretKey::new((*key).to_owned())))
                 .collect(),
         )),
+        connections: Arc::default(),
         revision: 1,
     })
 }

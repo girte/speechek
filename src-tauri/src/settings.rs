@@ -197,10 +197,9 @@ const HOTKEY_NAMED_KEYS: &[&str] = &[
     "tab",
 ];
 
-/// Launcher settings. `/api/settings` publishes `hotkey` and `mode` and nothing
-/// else; the settings window reads this same struct, `mute_during_recording`,
-/// `input_device`, `language`, `custom_vocabulary`, `dictation_languages` and
-/// `history_limit` included.
+/// The launcher settings document. `provider` stores only a selection, never
+/// a provider's card or credentials; selection and credentials meet in a
+/// pinned [`RuntimeSnapshot`]. An omitted provider selects Gemini.
 ///
 /// `mute_during_recording`, `input_device`, `language`, `custom_vocabulary`,
 /// `dictation_languages` and `history_limit` are the managed values a document
@@ -228,6 +227,9 @@ const HOTKEY_NAMED_KEYS: &[&str] = &[
 pub struct Settings {
     pub hotkey: String,
     pub mode: String,
+    /// `gemini` or `conn:<id>`. A missing connection does not alter this value.
+    #[serde(default = "default_provider")]
+    pub provider: String,
     pub mute_during_recording: bool,
     /// The selected input device id, or `None` for the system default device.
     pub input_device: Option<String>,
@@ -257,7 +259,39 @@ pub struct Settings {
 pub struct RuntimeSnapshot {
     pub settings: Settings,
     pub keys: Arc<KeyRing>,
+    pub connections: Arc<[Arc<crate::secrets::Connection>]>,
     pub revision: u64,
+}
+
+pub enum ProviderRef<'a> {
+    Gemini,
+    Connection(&'a Arc<crate::secrets::Connection>),
+    Unavailable,
+}
+
+impl RuntimeSnapshot {
+    pub fn connection(&self, provider_id: &str) -> Option<&Arc<crate::secrets::Connection>> {
+        let id = provider_id.strip_prefix("conn:")?;
+        self.connections.iter().find(|connection| connection.id == id)
+    }
+
+    pub fn selected_provider(&self) -> ProviderRef<'_> {
+        if self.settings.provider == "gemini" {
+            ProviderRef::Gemini
+        } else {
+            self.connection(&self.settings.provider)
+                .map_or(ProviderRef::Unavailable, ProviderRef::Connection)
+        }
+    }
+}
+
+fn default_provider() -> String {
+    "gemini".to_owned()
+}
+
+pub(crate) fn valid_provider(provider: &str) -> bool {
+    provider == "gemini"
+        || provider.strip_prefix("conn:").is_some_and(crate::secrets::valid_connection_id)
 }
 
 pub struct SharedRuntime {
@@ -603,6 +637,9 @@ pub fn patch_settings_document(raw: &str, settings: &Settings) -> Result<String,
     if !matches!(mode, "live" | "smart" | "verbatim") {
         return Err(invalid("mode"));
     }
+    if !valid_provider(&settings.provider) {
+        return Err(invalid("provider"));
+    }
     if settings
         .input_device
         .as_deref()
@@ -680,6 +717,18 @@ pub fn patch_settings_document(raw: &str, settings: &Settings) -> Result<String,
     // together, in this fixed order and as a single edit, so a document missing
     // more than one never gets several zero-width insertions at one offset.
     let mut missing: Vec<(&str, String)> = Vec::new();
+    match single_member(&members, "provider")? {
+        Some(member) => match member_value(member, &masked) {
+            Value::String(value) if valid_provider(&value) => {
+                edits.push((member.value_span.clone(), json_string(&settings.provider)));
+            }
+            _ => return Err(invalid("provider")),
+        },
+        None if settings.provider != "gemini" => {
+            missing.push(("provider", json_string(&settings.provider)));
+        }
+        None => {}
+    }
     match single_member(&members, "mute_during_recording")? {
         Some(member) => edits.push((
             member.value_span.clone(),
@@ -755,6 +804,7 @@ fn verify_patched(document: &str, settings: &Settings) -> Result<(), ConfigError
     let expected = Settings {
         hotkey: ts_trim(&settings.hotkey).to_owned(),
         mode: ts_trim(&settings.mode).to_owned(),
+        provider: settings.provider.clone(),
         mute_during_recording: settings.mute_during_recording,
         input_device: settings.input_device.clone(),
         language: settings.language,
@@ -995,6 +1045,7 @@ fn managed_member<'a>(
 /// What a managed property has to look like, as the catalog spells it.
 fn requirement(name: &str) -> UiMessage {
     let key = match name {
+        "provider" => MessageId::ConnectionProviderRequirement,
         "hotkey" => MessageId::ConfigHotkeyRequirement,
         "mode" => MessageId::ConfigModeRequirement,
         "input_device" => MessageId::ConfigInputDeviceRequirement,
@@ -1129,9 +1180,19 @@ fn settings_from_members(
         Err(error) => return Err(named(error.ui)),
     };
 
+    let provider = match single_member(members, "provider") {
+        Ok(Some(member)) => match member_value(member, document) {
+            Value::String(value) if valid_provider(&value) => value,
+            _ => return Err(invalid("provider")),
+        },
+        Ok(None) => default_provider(),
+        Err(error) => return Err(named(error.ui)),
+    };
+
     Ok(Settings {
         hotkey,
         mode,
+        provider,
         mute_during_recording,
         input_device,
         language,
@@ -2871,6 +2932,7 @@ mod tests {
             &Settings {
                 hotkey: "Ctrl+Shift+F9".to_owned(),
                 mode: "verbatim".to_owned(),
+                provider: default_provider(),
                 mute_during_recording: true,
                 input_device: Some("wasapi:card-two".to_owned()),
                 language: Language::En,
@@ -2916,6 +2978,7 @@ mod tests {
         let switched_on = Settings {
             hotkey: "F2".to_owned(),
             mode: "live".to_owned(),
+            provider: default_provider(),
             mute_during_recording: true,
             input_device: Some("wasapi:card-one".to_owned()),
             language: Language::En,
@@ -2937,6 +3000,7 @@ mod tests {
         let switched_off = Settings {
             hotkey: "F2".to_owned(),
             mode: "live".to_owned(),
+            provider: default_provider(),
             mute_during_recording: false,
             input_device: None,
             language: Language::En,
@@ -2970,6 +3034,7 @@ mod tests {
         let expected = Settings {
             hotkey: "F2".to_owned(),
             mode: "smart".to_owned(),
+            provider: default_provider(),
             mute_during_recording: false,
             input_device: None,
             language: Language::En,
@@ -3250,6 +3315,7 @@ mod tests {
         let settings = Settings {
             hotkey: "F2".to_owned(),
             mode: "live".to_owned(),
+            provider: default_provider(),
             mute_during_recording: false,
             input_device: None,
             language: Language::En,
@@ -3298,6 +3364,7 @@ mod tests {
         let changed = Settings {
             hotkey: "Ctrl+Shift+F9".to_owned(),
             mode: "verbatim".to_owned(),
+            provider: default_provider(),
             mute_during_recording: true,
             input_device: Some("wasapi:new".to_owned()),
             language: Language::En,
@@ -3403,6 +3470,7 @@ mod tests {
         let settings = Settings {
             hotkey: "F2".to_owned(),
             mode: "live".to_owned(),
+            provider: default_provider(),
             mute_during_recording: false,
             input_device: None,
             language: Language::En,
@@ -3633,6 +3701,7 @@ mod tests {
         let settings = Settings {
             hotkey: "F2".to_owned(),
             mode: "live".to_owned(),
+            provider: default_provider(),
             mute_during_recording: false,
             input_device: None,
             language: Language::En,
@@ -3696,6 +3765,7 @@ mod tests {
         patch_settings_document(duplicated, &Settings {
             hotkey: "F2".to_owned(),
             mode: "live".to_owned(),
+            provider: default_provider(),
             mute_during_recording: true,
             input_device: None,
             language: Language::En,
@@ -3704,6 +3774,33 @@ mod tests {
             history_limit: DEFAULT_HISTORY_LIMIT,
         })
         .expect_err("a repeated switch must refuse the patch");
+    }
+
+    #[test]
+    fn provider_defaults_and_missing_references_are_not_substituted() {
+        fn parse(raw: &str) -> Result<Settings, ConfigError> {
+            parse_settings_document_with_language(
+                raw, Path::new("settings.json"), MessageId::SettingsFileRole, Language::En,
+            )
+        }
+        let original = r#"{"hotkey":"F2","mode":"live","notes":4}"#;
+        let mut settings = parse(original).unwrap();
+        assert_eq!(settings.provider, "gemini");
+        settings.provider = "conn:012345abcdef".to_owned();
+        let patched = patch_settings_document(original, &settings).unwrap();
+        let snapshot = RuntimeSnapshot {
+            settings: parse(&patched).unwrap(),
+            keys: Arc::new(KeyRing::empty()),
+            connections: Arc::default(),
+            revision: 1,
+        };
+        assert_eq!(snapshot.settings, settings);
+        assert!(matches!(snapshot.selected_provider(), ProviderRef::Unavailable));
+        for invalid in ["null", "false", "\"Gemini\"", "\" conn:012345abcdef\"", "\"conn:012345ABCDEf\"", "\"conn:012345abcde\"", "\"conn:012345abcdef0\""] {
+            let raw = format!(r#"{{"hotkey":"F2","mode":"live","provider":{invalid}}}"#);
+            let error = parse(&raw).expect_err("invalid provider ignored");
+            assert!(error.to_string().contains("provider"));
+        }
     }
 
     /// A dictation keeps the configuration it started with while a general
@@ -3723,6 +3820,7 @@ mod tests {
             settings: Settings {
                 hotkey: "F2".to_owned(),
                 mode: "live".to_owned(),
+                provider: default_provider(),
                 mute_during_recording: false,
                 input_device: None,
                 language: Language::En,
@@ -3731,6 +3829,7 @@ mod tests {
                 history_limit: DEFAULT_HISTORY_LIMIT,
             },
             keys: Arc::clone(&ring),
+            connections: Arc::default(),
             revision: 1,
         });
         let runtime = SharedRuntime::new(Arc::clone(&pinned));
@@ -3747,6 +3846,7 @@ mod tests {
             settings: Settings {
                 hotkey: "F2".to_owned(),
                 mode: "smart".to_owned(),
+                provider: default_provider(),
                 mute_during_recording: true,
                 input_device: Some("wasapi:card-one".to_owned()),
                 language: Language::En,
@@ -3755,6 +3855,7 @@ mod tests {
                 history_limit: DEFAULT_HISTORY_LIMIT,
             },
             keys: Arc::clone(&ring),
+            connections: Arc::default(),
             revision: 2,
         }));
 
@@ -4283,6 +4384,7 @@ mod tests {
         let settings = Settings {
             hotkey: "F2".to_owned(),
             mode: "live".to_owned(),
+            provider: default_provider(),
             mute_during_recording: false,
             input_device: None,
             language: Language::En,
