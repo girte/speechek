@@ -84,7 +84,7 @@ const FILES_UPLOAD_PATH: &str = "/upload/v1beta/files";
 const INTERACTIONS_PATH: &str = "/v1beta/interactions";
 
 /// Batch transcription model backing both `smart` and `verbatim` modes.
-const BATCH_MODEL: &str = "gemini-3.5-transcribe";
+const BATCH_MODEL: &str = "gemini-transcribe-1";
 
 /// The browser records exactly this container/encoding; both the upload and
 /// the interaction announce it.
@@ -471,7 +471,7 @@ impl Provider {
     }
 
     /// Interactions API transcription: the body built by [`interaction_payload`],
-    /// pinned to `gemini-3.5-transcribe`. The transcript is `output_text`; when
+    /// pinned to `gemini-transcribe-1`. The transcript is `output_text`; when
     /// it is blank, the text parts of `outputs` and then of `steps` content are
     /// used. `vocabulary` is the custom vocabulary the body biases recognition
     /// toward; an empty slice adds no vocabulary field at all. `languages` are
@@ -1115,11 +1115,11 @@ async fn google_failure(
     google_failure_body(google_status, action, body, keys)
 }
 
-/// Classifies one non-2xx body. The thinking gate the unary
-/// `gemini-3.5-transcribe` route currently rejects every transcription with is
-/// reported as the standalone hint instead of the upstream text; every other
-/// failure keeps the redacted detail. Split from [`google_failure`] so the
-/// classification is testable without an HTTP response.
+/// Classifies one non-2xx body. The thinking gate seen on the unary
+/// `gemini-3.5-transcribe` batch route (googleapis/js-genai#2011) gets a standalone
+/// hint. Keep this mapping for `gemini-transcribe-1` until the fix is confirmed;
+/// other failures keep the redacted detail. Split from [`google_failure`] so
+/// the classification is testable without an HTTP response.
 fn google_failure_body(
     google_status: u16,
     action: MessageId,
@@ -1158,11 +1158,11 @@ fn google_failure_body(
         .with_arg("status", json!(google_status)))
 }
 
-/// The thinking gate: an HTTP 400 whose upstream message names the thinking
-/// setting the unary `gemini-3.5-transcribe` route currently rejects every
-/// request over (googleapis/js-genai#2011). Only this status and these two
-/// wordings qualify, so an unrelated 400 keeps its redacted detail; Live Smart
-/// never reaches this mapping at all.
+/// Matches the HTTP 400 thinking gate observed on the unary batch route for
+/// `gemini-3.5-transcribe` (googleapis/js-genai#2011). Keep matching it for
+/// `gemini-transcribe-1` until the fix is confirmed. Only this status and these
+/// two wordings qualify, so unrelated 400s keep their redacted detail. Live Smart
+/// never reaches this mapping.
 fn is_thinking_gate_error(google_status: u16, message: &str) -> bool {
     google_status == 400
         && (contains_ignore_ascii_case(message, "thinking is not enabled")
@@ -1385,14 +1385,13 @@ mod tests {
         );
     }
 
-    /// The regression guard: the batch body stays exactly the shape that worked
-    /// through 2026-10-06, so neither mode carries a thinking field
+    /// Guards the batch request shape: neither mode carries a thinking field
     /// (`thinking_level`, `thinking_config`, `thinking_budget` or
-    /// `thinking_summaries`). Pinning a level is not a fix: since 2026-10-07
-    /// Google's unary `gemini-3.5-transcribe` route rejects every body,
-    /// including this one, with HTTP 400 `Thinking is not enabled for this
-    /// model`, and adding a level only changes that message to `Thinking level
-    /// is not supported for this model`.
+    /// `thinking_summaries`). The unary batch route was observed returning
+    /// HTTP 400 without a thinking level and with one on `gemini-3.5-transcribe`
+    /// (googleapis/js-genai#2011); adding a level only changed the error text.
+    /// Keep the request shape and the existing error mapping for
+    /// `gemini-transcribe-1` until the provider fix is confirmed.
     #[test]
     fn transcription_requests_never_ask_for_thinking() {
         for mode in [Value::String("smart".to_owned()), json!({ "type": "verbatim" })] {

@@ -509,7 +509,7 @@ const server = Bun.serve({
       return new Response("upgrade failed", { status: 400 });
     }
     if (req.method === "GET" && url.pathname === "/v1beta/models") {
-      return Response.json({ models: [{ name: "models/gemini-3.5-transcribe" }], nextPageToken: "" });
+      return Response.json({ models: [{ name: "models/gemini-transcribe-1" }], nextPageToken: "" });
     }
     if (req.method === "POST" && url.pathname === "/upload/v1beta/files") {
       return new Response("", {
@@ -563,7 +563,7 @@ const audio = Buffer.alloc(3200).toString("base64");
 if (protocol === "gemini") {
   // The fixture provider itself: speak the Gemini Live wire protocol.
   ws.onopen = () => {
-    ws.send(JSON.stringify({ setup: { model: "models/gemini-3.5-transcribe" } }));
+    ws.send(JSON.stringify({ setup: { model: "models/gemini-transcribe-live-1" } }));
     setTimeout(() => ws.send(JSON.stringify({ realtimeInput: { audio: { data: audio, mimeType: "audio/pcm;rate=16000" } } })), 100);
     setTimeout(() => ws.send(JSON.stringify({ realtimeInput: { activityEnd: {} } })), 300);
   };

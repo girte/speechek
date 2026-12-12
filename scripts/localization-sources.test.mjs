@@ -73,7 +73,7 @@ test('HTML: unmarked authored text and attributes warn, marked fallbacks do not'
     '<input placeholder="4173">',
     '<span aria-label="Recording duration" data-i18n-aria-label="Beta">00:00</span>',
     '<button aria-label="Help: mode" data-i18n-aria-label="Beta">?</button>',
-    '<span class="model-name">gemini-3.5-transcribe-live</span>',
+    '<span class="model-name">gemini-transcribe-live-1</span>',
     '<span aria-hidden="true">◉</span>',
     '<span>SPEECHEK</span>',
     '<option value="en">English</option>',

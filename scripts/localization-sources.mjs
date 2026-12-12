@@ -38,7 +38,7 @@
  *   - empty / whitespace / letterless / single-character values (glyphs, timers)
  *   - `Speechek` and `Speechek — Dev/Test` brand / profile suffix
  *   - `Dev`, `Test`, and the language self-names `English` / `Русский`
- *   - single tokens containing a digit (F2, 4173, gemini-3.5-transcribe)
+ *   - single tokens containing a digit (F2, 4173, gemini-transcribe-1)
  *   - `*Error` DOM exception names
  *   - colon/dash code ids (`speechek:settings-hotkey-key`) and camelCase ids
  *   - key combos (`Ctrl+Shift+Space`)
@@ -227,7 +227,7 @@ function isAuthoredUiText(raw) {
   if (trimmed.length === 1) return false; // single glyph or letter placeholder
   if (/^speechek(\s*[-\u2013\u2014]?\s*(dev|test))?$/i.test(trimmed)) return false; // brand / suffix
   if (/^(dev|test|english|\u0440\u0443\u0441\u0441\u043a\u0438\u0439)$/i.test(trimmed)) return false; // profile, self-names
-  if (!/\s/.test(trimmed) && /[0-9]/.test(trimmed)) return false; // F2, 4173, gemini-3.5-transcribe
+  if (!/\s/.test(trimmed) && /[0-9]/.test(trimmed)) return false; // F2, 4173, gemini-transcribe-1
   // All-caps copy stays eligible: `SAVE` is user-visible text, not a code id.
   if (/^[A-Za-z][A-Za-z0-9]*Error$/.test(trimmed)) return false; // AbortError, NotAllowedError
   if (/^[a-z][a-z0-9]*(?:[.:_-][a-z0-9]+)+$/.test(trimmed)) return false; // colon/dash code ids

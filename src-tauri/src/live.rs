@@ -69,7 +69,7 @@ use crate::secrets::{KeyRing, SecretKey};
 
 /// The Live model the relay drives; the value is the exact model name sent in
 /// the setup frame.
-const LIVE_MODEL: &str = "gemini-3.5-transcribe-live";
+const LIVE_MODEL: &str = "gemini-transcribe-live-1";
 
 /// The recorder's audio contract: 16 kHz mono PCM16.
 const SAMPLE_RATE: u32 = 16_000;
@@ -4286,7 +4286,7 @@ mod relay_tests {
         let setups = content_bodies(&records, "live_setup");
         assert_eq!(setups.len(), 1, "one setup frame, one record: {setups:?}");
         assert!(
-            setups[0].contains("models/gemini-3.5-transcribe-live"),
+            setups[0].contains("models/gemini-transcribe-live-1"),
             "the exact model the socket was opened with: {setups:?}"
         );
         assert!(

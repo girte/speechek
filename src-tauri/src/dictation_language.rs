@@ -1,8 +1,8 @@
-//! The dictation languages: the BCP-47 codes Gemini 3.5 Transcribe documents for
-//! both the batch and the Live model, each with the catalog key that names it.
-//! Sources (identical lists, checked 2026-10-11):
-//! https://ai.google.dev/gemini-api/docs/transcribe#supported-languages
-//! https://ai.google.dev/gemini-api/docs/live-api/live-transcribe#supported-languages
+//! The BCP-47 dictation languages documented for Gemini Transcribe 1 and
+//! Gemini Transcribe Live 1, each with the catalog key that names it.
+//! Sources (identical lists, checked 2026-12-12):
+//! https://aistudio.google.com/docs/models/gemini-transcribe-1#supported-languages
+//! https://aistudio.google.com/docs/models/gemini-transcribe-live-1#supported-languages
 
 use serde::Serialize;
 

@@ -4,7 +4,7 @@
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Local-only Smart vs Verbatim transcription comparison using Gemini 3.5 Transcribe (Live + batch).",
+  "description": "Local-only Smart vs Verbatim transcription comparison using Gemini Transcribe 1 (Live + batch).",
   "scripts": {
     "tauri": "tauri"
   },

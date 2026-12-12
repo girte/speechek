@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 The text of each GitHub Release is generated from the matching version section below plus a fixed install/unsigned/known-limitations/SHA-256 footer.
 
+## [Unreleased]
+
+### Changed
+
+- Recognition now uses `gemini-transcribe-live-1` (Live Smart) and `gemini-transcribe-1` (Smart and Verbatim), Google's successors to the 3.5 Transcribe models. No settings changes are needed. ([#16](https://github.com/girte/speechek/issues/16))
+
 ## [0.5.1] - 2026-10-23
 
 ### Fixed
