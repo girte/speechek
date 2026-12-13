@@ -9,6 +9,8 @@
   "UiLanguageHelpAria": { "en": "Help: interface language", "ru": "Подсказка: язык интерфейса" },
   "MicrophonePreparing": { "en": "Preparing microphone…", "ru": "Подготовка микрофона…" },
   "MicrophoneNoSound": { "en": "Microphone sends no sound", "ru": "Микрофон не передаёт звук" },
+  "OverlayMicPreparing": { "en": "Preparing", "ru": "Подготовка" },
+  "OverlayMicNoSound": { "en": "No sound", "ru": "Нет звука" },
   "OverlayRecording": { "en": "Recording", "ru": "Запись" },
   "OverlayProcessing": { "en": "Processing", "ru": "Идёт обработка" },
   "OverlayCopied": { "en": "Copied — paste manually", "ru": "Скопировано — вставьте вручную" },

@@ -201,22 +201,10 @@ p { margin: 0; }
 
 .overlay[data-state="preview"] .pill { border-style: dashed; }
 
-/* Give warm-up messages the meter's space in the compact window. Keep the
-   elapsed time beside the readout and the mode or warning below the status. */
-.overlay[data-state="arming"] .meter,
-.overlay[data-state="no-sound"] .meter { display: none; }
-
-.overlay[data-state="arming"] .readout,
-.overlay[data-state="no-sound"] .readout { flex: 1 1 auto; }
-
-.overlay[data-state="arming"] .status,
-.overlay[data-state="no-sound"] .status {
-  white-space: normal;
-  line-height: 1.15;
-  color: var(--accent-text);
-}
-
-.overlay[data-state="no-sound"] .status { color: var(--error); }
+/* Warm-up keeps the recording layout: same meter, status and timer, with only
+   the status word changed and the bars dimmed until the microphone sends sound. */
+.overlay[data-state="arming"] .bar,
+.overlay[data-state="no-sound"] .bar { opacity: 0.7; }
 
 .overlay[data-state="transcribing"] .meter,
 .overlay[data-state="transcribing"] .timer { display: none; }

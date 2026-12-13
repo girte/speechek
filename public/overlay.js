@@ -902,8 +902,8 @@ function showElapsed() {
 
 const COPY_KEYS = {
   preview: 'OverlayPreview',
-  arming: 'MicrophonePreparing',
-  'no-sound': 'MicrophoneNoSound',
+  arming: 'OverlayMicPreparing',
+  'no-sound': 'OverlayMicNoSound',
   recording: 'OverlayRecording',
   transcribing: 'OverlayProcessing',
   copied: 'OverlayCopied',

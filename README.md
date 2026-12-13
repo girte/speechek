@@ -27,7 +27,7 @@ Windows 11, no subscription, no local models, no powerful GPU.
 ## How it works
 
 1. Put the cursor where the text should go: a chat, an email, a document, a prompt box.
-2. Press **F2**. Some microphones (for example, with NVIDIA Broadcast) need a moment. Wait for the pill to switch from **Preparing microphone…** to **Recording**, then speak.
+2. Press **F2**. Some microphones (for example, with NVIDIA Broadcast) need a moment. Wait for the pill to switch from **Preparing** to **Recording**, then speak.
 3. Press **F2** again. Your selected provider recognizes the recording, and Speechek pastes the finished text into the field.
 
 Changed your mind halfway? Press **Esc**. The recording is dropped, nothing gets pasted, and your clipboard stays as it was. Audio already sent to a provider can't be called back.
