@@ -40,6 +40,7 @@
  */
 
 import { createRecorder as createCoreRecorder } from './recorder-core.js';
+export { createMicWarmup } from './recorder-core.js';
 
 /* -------------------------------------------------------------------------- */
 /* constants                                                                   */

@@ -10,10 +10,11 @@
  *
  * A dictation, as this page sees it:
  *
- *   toggle ─► arming ──first frame──► recording ──toggle──► transcribing
- *                │                                              │
- *                └─ start failed ─► error                        ├─ text ─► insert_text ─► finish_session success
- *                                                                └─ no text ─► error ─► finish_session error
+ *   toggle ─► preparing ──mic ready──► recording
+ *                 └─ 5 s of zero frames ─► no sound ──mic ready──► recording
+ *
+ *   stop ─► transcribing ┬─ text ─► insert_text ─► finish_session success
+ *                        └─ no text ─► error ─► finish_session error
  *
  * `speechek:cancel` takes any of those states out of the dictation: Escape was
  * pressed, the take is dropped, and no request of it is made or awaited — the
@@ -29,21 +30,21 @@
  * system sound the shell tried to silence for this take and could not work
  * with. It takes over the second line of the pill and the dictation records on.
  *
- * The arming state is held until the shell delivers its first real frame, so
- * the bars never move on their own. The two shell events one dictation can
- * produce — the arm itself and the stop the shell queued while it was arming —
- * share a generation, so a generation is accepted at most twice and never after
- * a newer one has arrived. A stop waits for every frame the shell had already
- * queued before the recorder is closed, so the tail reaches Live and the WAV.
+ * The first frame starts the elapsed timer, even when it contains only zeros.
+ * Readiness changes the status, never which frames reach the recorder. The start
+ * and stop share a generation; an older generation cannot change the current
+ * take. A stop waits for every queued frame before closing the recorder, so the
+ * tail reaches Live and the WAV.
  */
 
-import { createRecorder } from './recorder.js';
+import { createMicWarmup, createRecorder } from './recorder.js';
 import { t, formatError, initI18n, onLanguageChange, applyTranslations, refreshLanguageSnapshot } from './i18n.js';
 
-/** The only event the shell sends to the overlay, and the only recording trigger. */
+/** The shell's hotkey event is the only recording trigger. */
 const EVENT_TOGGLE = 'speechek:toggle';
-/** The shell's native capture: one audio frame, and one capture failure. */
+/** The shell's native capture: audio frames, microphone readiness and failure. */
 const EVENT_PCM_FRAME = 'speechek:pcm-frame';
+const EVENT_MIC_READY = 'speechek:mic-ready';
 const EVENT_MIC_ERROR = 'speechek:mic-error';
 /**
  * The shell could not silence the system for this take, or could not give the
@@ -161,6 +162,7 @@ async function boot() {
     unlisteners.push(await tauri.event.listen(EVENT_TOGGLE, onToggle));
     unlisteners.push(await tauri.event.listen(EVENT_CANCEL, onCancel));
     unlisteners.push(await tauri.event.listen(EVENT_PCM_FRAME, onPcmFrame));
+    unlisteners.push(await tauri.event.listen(EVENT_MIC_READY, onMicReady));
     unlisteners.push(await tauri.event.listen(EVENT_MIC_ERROR, onMicError));
     unlisteners.push(await tauri.event.listen(EVENT_MUTE_WARNING, onMuteWarning));
     unlisteners.push(await tauri.event.listen('transcribe-progress', onTranscribeProgress));
@@ -285,6 +287,7 @@ async function beginSession(generation) {
     sessionId: null,
     phase: 'starting',
     sampled: false,
+    mic: createMicWarmup(() => renderCaptureStatus(active)),
     settled: false,
     finished: false,
     error: null,
@@ -392,7 +395,7 @@ async function beginSession(generation) {
     // on whatever live state it is in.
     active.warning = fallbackLine(chosen.trim());
     const painted = overlay.dataset.state;
-    if (painted === 'arming' || painted === 'recording' || painted === 'transcribing') {
+    if (painted === 'arming' || painted === 'no-sound' || painted === 'recording' || painted === 'transcribing') {
       renderProgress(active, painted);
     }
   }
@@ -411,6 +414,7 @@ async function endSession(active) {
   capTimer = null;
 
   active.phase = 'transcribing';
+  active.mic.stop();
   stopMeter();
   stopTimer();
   renderProgress(active, 'transcribing');
@@ -453,6 +457,7 @@ async function endSession(active) {
 function cancelSession(active) {
   if (!active || active.finished) return;
   active.finished = true;
+  active.mic.stop();
   clearTimeout(capTimer);
   capTimer = null;
   stopMeter();
@@ -479,6 +484,7 @@ async function abortSession(active, message, detail) {
   capTimer = null;
   if (!isLive(active) || active.phase === 'transcribing') return;
   active.phase = 'transcribing';
+  active.mic.stop();
   // The message goes up before the teardown: releasing the capture takes a
   // moment, and a failure is not something to keep the user waiting for.
   active.error = message;
@@ -541,6 +547,7 @@ async function insertText(active, text) {
 function finish(active) {
   if (!isLive(active) || active.finished) return false;
   active.finished = true;
+  active.mic.stop();
   clearTimeout(capTimer);
   capTimer = null;
   stopMeter();
@@ -628,8 +635,7 @@ function ensureRecorder() {
         trackRelease(next);
       },
       onLevel(level) {
-        // Only a level: the transition out of arming belongs to the first frame
-        // the shell delivers, so bars that never move cannot end it either.
+        // Display level never decides whether native capture is ready.
         if (!isLive(session)) return;
         aim(level);
       },
@@ -702,15 +708,22 @@ function onPcmFrame(event) {
     isLive(active) && active.generation === running.generation && !active.sampled
     && (active.phase === 'starting' || active.phase === 'live')
   ) {
-    // The first frame the shell really captured is the only thing that ends the
-    // arming visual: a capture that never delivers one keeps waiting.
+    // Elapsed time still measures capture, including any leading zero frames.
     active.sampled = true;
+    active.mic.firstFrame();
     startMeter();
     startTimer();
-    renderProgress(active, 'recording');
   }
   ensureRecorder().acceptPcmChunk(samples);
   running.waiting?.();
+}
+
+function onMicReady(event) {
+  const active = session;
+  if (!isLive(active) || active.phase === 'transcribing'
+      || !capture || event?.payload?.generation !== capture.generation
+      || capture.generation !== active.generation) return;
+  active.mic.ready();
 }
 
 /**
@@ -753,9 +766,8 @@ function onMuteWarning(event) {
   }
   if (!isLive(active)) return;
   active.warning = message;
-  if (active.phase === 'live') renderProgress(active, 'recording');
-  else if (active.phase === 'transcribing') renderProgress(active, 'transcribing');
-  else renderProgress(active, 'arming');
+  if (active.phase === 'transcribing') renderProgress(active, 'transcribing');
+  else renderCaptureStatus(active);
 }
 
 /**
@@ -890,7 +902,8 @@ function showElapsed() {
 
 const COPY_KEYS = {
   preview: 'OverlayPreview',
-  arming: 'OverlayArming',
+  arming: 'MicrophonePreparing',
+  'no-sound': 'MicrophoneNoSound',
   recording: 'OverlayRecording',
   transcribing: 'OverlayProcessing',
   copied: 'OverlayCopied',
@@ -932,7 +945,7 @@ function detail(state) {
  * that already say what happened are not overwritten by it.
  */
 function warningLine(state) {
-  if (state !== 'arming' && state !== 'recording' && state !== 'transcribing') return null;
+  if (state !== 'arming' && state !== 'no-sound' && state !== 'recording' && state !== 'transcribing') return null;
   const active = session;
   return isLive(active) && active.warning ? active.warning : null;
 }
@@ -951,10 +964,16 @@ function render(state, options = {}) {
 function renderText() {
   const { state, options, warning } = display;
   statusLine.textContent = options.message == null ? message(state) : pillErrorText(options.message);
-  const fallback = !snapshotReady && ['idle', 'preview', 'arming', 'recording', 'transcribing'].includes(state)
+  const fallback = !snapshotReady && ['idle', 'preview', 'arming', 'no-sound', 'recording', 'transcribing'].includes(state)
     ? { key: 'UiLanguageReadFailed' } : null;
   const secondLine = options.detail ?? warning ?? fallback;
   modeLine.textContent = secondLine == null ? detail(state) : (secondLine === '' ? '' : formatError(secondLine));
+}
+
+function renderCaptureStatus(active) {
+  if (!isLive(active) || active.phase === 'transcribing') return;
+  const state = active.mic.state;
+  renderProgress(active, state === 'preparing' ? 'arming' : state);
 }
 
 /** A running capture keeps running, but an error already reported stays visible. */
@@ -1058,6 +1077,7 @@ function fallbackLine(device) {
 // belongs to is going away with it.
 window.addEventListener('pagehide', () => {
   clearTimeout(capTimer);
+  session?.mic.stop();
   stopMeter();
   stopTimer();
   void closeNative();

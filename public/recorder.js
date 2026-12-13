@@ -13,6 +13,7 @@
  * Callbacks:
  *   onState(state)          'idle' | 'arming' | 'recording' | 'stopping'
  *   onLevel(level)          peak level 0..1, at most ~30 reports per second
+ *   onBrowserPcm(chunk)     optional PCM observation for browser recording status only
  *   onInterim(mode, text)   provisional text; never a result
  *   onFinal(mode, text)     confirmed text only
  *   onError(mode, message, ui)  mode is 'live' | 'smart' | 'verbatim', or '' for
@@ -132,9 +133,53 @@ function httpFailure(result, status, fallbackDiagnostic = '') {
   return failure;
 }
 
+/** Presentation state for one take, independent of recording and providers. */
+export function createMicWarmup(onChange) {
+  let state = 'preparing';
+  let timer = null;
+
+  function cancelWarning() {
+    clearTimeout(timer);
+    timer = null;
+  }
+
+  function firstFrame() {
+    if (state !== 'preparing' || timer !== null) return;
+    timer = setTimeout(() => {
+      timer = null;
+      if (state !== 'preparing') return;
+      state = 'no-sound';
+      onChange(state);
+    }, 5000);
+  }
+
+  function ready() {
+    if (state === 'stopped' || state === 'recording') return;
+    cancelWarning();
+    state = 'recording';
+    onChange(state);
+  }
+
+  return {
+    get state() { return state; },
+    firstFrame,
+    ready,
+    observeBrowserPcm(samples) {
+      if (state === 'stopped' || state === 'recording' || samples.length === 0) return;
+      if (samples.some((sample) => sample !== 0)) ready();
+      else firstFrame();
+    },
+    stop() {
+      state = 'stopped';
+      cancelWarning();
+    },
+  };
+}
+
 export function createRecorder(handlers = {}) {
   const onState = typeof handlers.onState === 'function' ? handlers.onState : () => {};
   const onLevel = typeof handlers.onLevel === 'function' ? handlers.onLevel : () => {};
+  const onBrowserPcm = typeof handlers.onBrowserPcm === 'function' ? handlers.onBrowserPcm : null;
   const onInterim = typeof handlers.onInterim === 'function' ? handlers.onInterim : () => {};
   const onFinal = typeof handlers.onFinal === 'function' ? handlers.onFinal : () => {};
   const onError = typeof handlers.onError === 'function' ? handlers.onError : () => {};
@@ -383,8 +428,11 @@ export function createRecorder(handlers = {}) {
 
   function handleWorklet(data) {
     if (!data) return;
-    if (data.type === 'audio') ingest(new Int16Array(data.buffer));
-    else if (data.type === 'level') emitLevel(data.level);
+    if (data.type === 'audio') {
+      const chunk = new Int16Array(data.buffer);
+      if (state === 'recording' && !disposed) onBrowserPcm?.(chunk);
+      ingest(chunk);
+    } else if (data.type === 'level') emitLevel(data.level);
   }
 
   /** Waits for a worklet to hand over its final PCM chunk. */

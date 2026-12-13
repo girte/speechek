@@ -48,6 +48,8 @@ use crate::diagnostics::{
 
 /// Emitted for every captured frame, to the window of the take it belongs to.
 const EVENT_PCM_FRAME: &str = "speechek:pcm-frame";
+/// Emitted once to the owner when its capture first produces a non-zero PCM sample.
+const EVENT_MIC_READY: &str = "speechek:mic-ready";
 /// Emitted when the microphone cannot be opened, or stops while it captures,
 /// to the window of the take it belongs to.
 const EVENT_MIC_ERROR: &str = "speechek:mic-error";
@@ -168,6 +170,11 @@ struct Frame {
     generation: u64,
     sequence: u64,
     data: String,
+}
+
+#[derive(Clone, Serialize)]
+struct MicReady {
+    generation: u64,
 }
 
 /// One line the renderer shows for a capture of a dictation: why the microphone
@@ -291,6 +298,7 @@ trait FrameEmitter {
     type Error: std::fmt::Display;
 
     fn emit(&mut self, owner: CaptureOwner, frame: Frame) -> Result<(), Self::Error>;
+    fn mic_ready(&mut self, owner: CaptureOwner);
 }
 
 /// The window of the take: what every production capture emits to.
@@ -303,6 +311,18 @@ impl FrameEmitter for WindowEmitter {
 
     fn emit(&mut self, owner: CaptureOwner, frame: Frame) -> Result<(), Self::Error> {
         self.app.emit_to(owner.label(), EVENT_PCM_FRAME, frame)
+    }
+
+    fn mic_ready(&mut self, owner: CaptureOwner) {
+        let payload = MicReady {
+            generation: owner.generation(),
+        };
+        if let Err(err) = self.app.emit_to(owner.label(), EVENT_MIC_READY, payload) {
+            eprintln!(
+                "speechek: cannot report microphone readiness to the {} window: {err}.",
+                owner.label()
+            );
+        }
     }
 }
 
@@ -557,6 +577,10 @@ struct Encoder<E: FrameEmitter = WindowEmitter> {
     owner: CaptureOwner,
     /// Sequence of the last emitted frame; zero before the first one.
     sequence: u64,
+    mic_has_signal: bool,
+    /// A frame can arrive before the capture is installed; only a current,
+    /// installed capture may announce readiness.
+    mic_ready_pending: bool,
     /// Source frames still needed for the next interpolation step.
     pending: VecDeque<f32>,
     /// Where the next output sample sits in `pending`, in source frames.
@@ -583,6 +607,8 @@ impl<E: FrameEmitter> Encoder<E> {
             emitter,
             owner,
             sequence: 0,
+            mic_has_signal: false,
+            mic_ready_pending: false,
             pending: VecDeque::new(),
             position: 0.0,
             ratio: f64::from(source_rate) / f64::from(RATE_HZ),
@@ -633,7 +659,17 @@ impl<E: FrameEmitter> Encoder<E> {
         }
     }
 
+    fn report_mic_ready(&mut self, closed: &AtomicU64, admission: u64) {
+        if std::mem::take(&mut self.mic_ready_pending) && current(closed, admission) {
+            self.emitter.mic_ready(self.owner);
+        }
+    }
+
     fn frame(&mut self) {
+        if !self.mic_has_signal && self.chunk.iter().any(|&sample| sample != 0) {
+            self.mic_has_signal = true;
+            self.mic_ready_pending = true;
+        }
         self.sequence += 1;
         let sequence = self.sequence;
         self.bytes.clear();
@@ -750,6 +786,8 @@ impl FrameEmitter for CollectEmitter {
         self.frames.push((frame.sequence, bytes));
         Ok(())
     }
+
+    fn mic_ready(&mut self, _owner: CaptureOwner) {}
 }
 
 #[cfg(all(test, debug_assertions, feature = "dev-diagnostics"))]
@@ -2405,6 +2443,7 @@ fn session_thread(
                 Ok(()) | Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) => {}
             }
+            opened.encoder.report_mic_ready(&state.closed, admission);
             if idle {
                 thread::sleep(IDLE_POLL);
             }
@@ -2552,6 +2591,61 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
+
+    #[derive(Default)]
+    struct ReadinessEmitter(Vec<CaptureOwner>);
+
+    impl super::FrameEmitter for ReadinessEmitter {
+        type Error = std::convert::Infallible;
+
+        fn emit(&mut self, _owner: CaptureOwner, _frame: super::Frame) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn mic_ready(&mut self, owner: CaptureOwner) {
+            self.0.push(owner);
+        }
+    }
+
+    #[test]
+    fn microphone_readiness_only_reports_the_first_nonzero_frame_of_each_current_take() {
+        let closed = AtomicU64::new(0);
+        let owner = CaptureOwner::Dictation(1);
+        let mut encoder =
+            super::Encoder::with_emitter(ReadinessEmitter::default(), owner, super::RATE_HZ);
+        encoder.push(&[0.0; super::FRAME_SAMPLES + 1]);
+        encoder.report_mic_ready(&closed, 0);
+        assert!(encoder.emitter.0.is_empty());
+
+        encoder.push(&[-0.001; super::FRAME_SAMPLES]);
+        encoder.report_mic_ready(&closed, 0);
+        assert_eq!(encoder.emitter.0, [owner]);
+        encoder.push(&[0.01; super::FRAME_SAMPLES]);
+        encoder.report_mic_ready(&closed, 0);
+        assert_eq!(encoder.emitter.0, [owner]);
+
+        closed.fetch_add(1, Ordering::SeqCst);
+        let owner = CaptureOwner::Lab(1);
+        let mut next =
+            super::Encoder::with_emitter(ReadinessEmitter::default(), owner, super::RATE_HZ);
+        next.push(&[0.01; super::FRAME_SAMPLES + 1]);
+        next.report_mic_ready(&closed, 1);
+        assert_eq!(next.emitter.0, [owner]);
+    }
+
+    #[test]
+    fn a_first_nonzero_frame_from_a_stale_capture_does_not_report_readiness() {
+        let closed = AtomicU64::new(0);
+        let mut encoder = super::Encoder::with_emitter(
+            ReadinessEmitter::default(),
+            CaptureOwner::Dictation(1),
+            super::RATE_HZ,
+        );
+        closed.fetch_add(1, Ordering::SeqCst);
+        encoder.push(&[0.01; super::FRAME_SAMPLES + 1]);
+        encoder.report_mic_ready(&closed, 0);
+        assert!(encoder.emitter.0.is_empty());
+    }
 
     /// A failure whose reason is one catalog key: a test builds errors here
     /// instead of spelling prose, and never asserts on the reason's text or

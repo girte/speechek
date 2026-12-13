@@ -56,7 +56,8 @@ const SETTINGS_SOURCE = JSON.stringify({ settings: { language: 'en' }, runtimeRe
 function makeFixtureTree(files = null) {
   const root = mkdtempSync(path.join(tmpdir(), FIXTURE_PREFIX));
   writeFileSync(path.join(root, 'dev-recorder.js'), DEV_SOURCE);
-  writeFileSync(path.join(root, 'recorder-core.js'), files?.core ?? CORE_SOURCE);
+  const core = files?.core ? `${files.core}\nexport { createMicWarmup } from './recorder-real.js';\n` : CORE_SOURCE;
+  writeFileSync(path.join(root, 'recorder-core.js'), core);
   for (const [name, source] of Object.entries(files?.extra ?? {})) {
     writeFileSync(path.join(root, name), source);
   }
@@ -387,6 +388,44 @@ async function runUnit() {
     expect(harness.complaints).toEqual([]);
     return harness.load();
   }
+
+  test('the no-sound warning waits five seconds from the first frame and clears on late readiness', async () => {
+    await withHarness({}, async (harness) => {
+      const { createMicWarmup } = await load(harness);
+      harness.useVirtualTimers();
+      const changes = [];
+      const mic = createMicWarmup((state) => changes.push(state));
+      await harness.advance(6000);
+      expect(mic.state).toBe('preparing');
+      expect(changes).toEqual([]);
+
+      mic.firstFrame();
+      await harness.advance(4999);
+      mic.firstFrame();
+      expect(changes).toEqual([]);
+      await harness.advance(1);
+      expect(changes).toEqual(['no-sound']);
+      mic.ready();
+      mic.ready();
+      expect(changes).toEqual(['no-sound', 'recording']);
+    });
+  });
+
+  test('stop suppresses stale readiness and a first browser frame with sound needs no warning', async () => {
+    await withHarness({}, async (harness) => {
+      const { createMicWarmup } = await load(harness);
+      harness.useVirtualTimers();
+      const states = [];
+      const old = createMicWarmup((state) => states.push(`old:${state}`));
+      old.observeBrowserPcm(new Int16Array(512));
+      old.stop();
+      old.ready();
+      const next = createMicWarmup((state) => states.push(`next:${state}`));
+      next.observeBrowserPcm(Int16Array.of(0, -1, 0));
+      await harness.advance(5000);
+      expect(states).toEqual(['next:recording']);
+    });
+  });
 
   /** A bound external take that is recording and has a socket. */
   async function boundTake(harness, module, generation = 1, modes = ['live']) {

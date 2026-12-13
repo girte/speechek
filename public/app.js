@@ -1,4 +1,4 @@
-import { createRecorder } from './recorder.js';
+import { createMicWarmup, createRecorder } from './recorder.js';
 import { t, formatError, initI18n, onLanguageChange, applyTranslations, acceptLanguageSnapshot, refreshLanguageSnapshot } from './i18n.js';
 
 const GEMINI_MODES = ['live', 'smart', 'verbatim'];
@@ -11,8 +11,9 @@ const shell = Boolean(tauri?.core?.invoke && tauri?.event?.listen);
 /** True inside any Speechek window, whether or not the shell answers this page. */
 const embedded = Boolean(tauri);
 
-/** The shell's native capture: one audio frame, its failure, and its window closing. */
+/** The shell's native capture: frames, readiness, failure and window closing. */
 const EVENT_PCM_FRAME = 'speechek:pcm-frame';
+const EVENT_MIC_READY = 'speechek:mic-ready';
 const EVENT_MIC_ERROR = 'speechek:mic-error';
 const EVENT_LAB_CLOSED = 'speechek:lab-closed';
 
@@ -58,6 +59,7 @@ const batchBegan = new Map();
 
 /** The recorder of the take that runs now; rebuilt after a take is dropped. */
 let recorder = null;
+let browserMic = null;
 /** The shell's native laboratory take; null while no native take runs. */
 let native = null;
 /** Every lab event subscription, released with the page. */
@@ -72,6 +74,7 @@ function subscribeCaptureEvents() {
   if (!shell) return Promise.resolve();
   return Promise.all([
     [EVENT_PCM_FRAME, onPcmFrame],
+    [EVENT_MIC_READY, onMicReady],
     [EVENT_MIC_ERROR, onMicError],
     [EVENT_LAB_CLOSED, onLabClosed],
   ].map(([name, handler]) => tauri.event.listen(name, handler)
@@ -233,6 +236,12 @@ function timeText(seconds) {
 }
 function stopTick() { clearInterval(tick); tick = null; }
 
+function showRecordingStatus(micState) {
+  if (micState === 'preparing') setStatus(ui('MicrophonePreparing'));
+  else if (micState === 'no-sound') setStatus(ui('MicrophoneNoSound'));
+  else setStatus(ui(modes.includes('live') ? 'LabRecordingAndTranscribing' : 'LabConnectionRecording'));
+}
+
 /** Status line after a take, from the recorder's report or from the live callbacks. */
 function summarize(report) {
   if (!sessionStarted) { setStatus(ui('LabRecordingCancelled')); return; }
@@ -270,7 +279,8 @@ function ensureRecorder() {
           setLabel(ui('LabStartRecording'));
           clearError();
           timer.textContent = '00:00';
-          setStatus(ui(shell ? 'LabOpeningMicrophone' : 'LabRequestingMicrophone'));
+          if (shell) showRecordingStatus('preparing');
+          else setStatus(ui('LabRequestingMicrophone'));
           for (const name of [...modes, ...connectionCards.keys()]) setResult(name, ui('LabWaitingRecordingEllipsis'), ui('LabWaiting'), true);
           return;
         }
@@ -283,11 +293,14 @@ function ensureRecorder() {
           tickFrom = Date.now();
           stopTick();
           tick = setInterval(() => { timer.textContent = timeText(Math.floor((Date.now() - tickFrom) / 1000)); }, 250);
-          setStatus(ui(modes.includes('live') ? 'LabRecordingAndTranscribing' : 'LabConnectionRecording'));
+          if (!shell) browserMic = createMicWarmup(showRecordingStatus);
+          showRecordingStatus('preparing');
           return;
         }
         if (next === 'stopping') {
           recording = false;
+          browserMic?.stop();
+          browserMic = null;
           stopTick();
           button.disabled = true;
           setLabel(ui('LabProcessing'));
@@ -301,6 +314,8 @@ function ensureRecorder() {
         }
         if (next === 'idle') {
           recording = false;
+          browserMic?.stop();
+          browserMic = null;
           stopTick();
           button.disabled = false;
           button.classList.remove('recording');
@@ -310,6 +325,7 @@ function ensureRecorder() {
         }
       },
       onLevel() { /* level meter is not part of this layout */ },
+      onBrowserPcm(chunk) { browserMic?.observeBrowserPcm(chunk); },
       onInterim(name, text) {
         setResult(name, text, ui('LabInterimText'));
       },
@@ -423,8 +439,15 @@ function onPcmFrame(event) {
     return;
   }
   take.received = sequence;
+  if (sequence === 1 && !take.stopping) take.mic.firstFrame();
   recorder?.acceptPcmChunk(samples);
   take.waiting?.();
+}
+
+function onMicReady(event) {
+  const take = native;
+  if (!take || take.stopping || event?.payload?.generation !== take.generation) return;
+  take.mic.ready();
 }
 
 /**
@@ -480,6 +503,7 @@ function dropNativeTake(take, message) {
   // late answer of a settled take belongs to a take nobody is showing.
   if (take.dropped || native !== take) return;
   take.dropped = true;
+  take.mic.stop();
   clearTimeout(take.capTimer);
   take.capTimer = null;
   native = null;
@@ -514,7 +538,10 @@ function dropNativeTake(take, message) {
  */
 async function beginNative() {
   if (native) return;
-  const take = { generation: null, received: 0, damaged: false, stopping: false, dropped: false, waiting: null, capTimer: null };
+  const take = {
+    generation: null, received: 0, damaged: false, stopping: false, dropped: false, waiting: null, capTimer: null,
+    mic: createMicWarmup(showRecordingStatus),
+  };
   native = take;
   try {
     await listening;
@@ -545,7 +572,6 @@ async function beginNative() {
     // recorder accepted the frames of it would drop the beginning of the take.
     await ensureRecorder().start({ modes, providers: providerIds, external: true });
     if (take.dropped || take.stopping || native !== take) return;
-    setStatus(ui('LabOpeningDeviceMicrophone'));
     let answer;
     try {
       answer = await tauri.core.invoke('lab_start_capture', { generation: take.generation });
@@ -557,9 +583,6 @@ async function beginNative() {
     if (typeof answer?.fallbackDevice === 'string' && answer.fallbackDevice) {
       showWarning(fallbackLine(answer.fallbackDevice));
     }
-    // The recorder announced the recording before the device was open; the take
-    // is only really running once the shell answers.
-    setStatus(ui(modes.includes('live') ? 'LabRecordingAndTranscribing' : 'LabConnectionRecording'));
     // An external take has no recorder timer; the laboratory keeps its ten minutes.
     take.capTimer = setTimeout(() => { void haltNative(); }, LAB_CAP_MS);
   } catch (cause) {
@@ -576,6 +599,7 @@ async function haltNative() {
   const take = native;
   if (!take || take.stopping) return;
   take.stopping = true;
+  take.mic.stop();
   clearTimeout(take.capTimer);
   take.capTimer = null;
   halting = true;
@@ -699,6 +723,7 @@ window.addEventListener('pagehide', () => {
   const take = native;
   if (take) {
     take.dropped = true;
+    take.mic.stop();
     clearTimeout(take.capTimer);
     take.capTimer = null;
     take.waiting?.();
