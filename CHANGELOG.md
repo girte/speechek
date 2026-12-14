@@ -5,6 +5,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 The text of each GitHub Release is generated from the matching version section below plus a fixed install/unsigned/known-limitations/SHA-256 footer.
 
+## [0.6.0] - 2026-12-14
+
+### Added
+
+- **OpenAI-compatible connections**: if you already have a compatible speech recognition server, add it in **Providers** and select it in **Recognition**. Connections transcribe after you stop recording and can split long recordings at pauses where possible to stay within the server's per-request limit. Optional chat-model cleanup runs after recognition. If it fails, Speechek pastes the original transcript and shows a warning. ([#15](https://github.com/girte/speechek/issues/15))
+- The laboratory compares all applied providers side by side on one recording. It includes each applied connection and, if you have Gemini keys, all three Gemini modes. ([#15](https://github.com/girte/speechek/issues/15))
+- **History** shows which provider recognized a recording. **Retry with** sends the saved audio to the provider currently selected in **Recognition**. ([#15](https://github.com/girte/speechek/issues/15))
+- **Get models** shows only transcription models in the transcription picker when the server labels at least one as such. Otherwise, the full list remains available there. ([#15](https://github.com/girte/speechek/issues/15))
+- The dictation pill and the laboratory show when the microphone is warming up. Wait for the pill to switch from **Preparing** to **Recording** before speaking. If the microphone starts sending audio but no usable sound arrives for five seconds, the pill shows **No sound** and the lab shows **Microphone sends no sound**.
+
+### Changed
+
+- **Settings** now has four sections: **Recognition**, **Providers**, **General**, and **History**. The former API keys tab is now **Providers**, where you manage Gemini keys and connections. ([#15](https://github.com/girte/speechek/issues/15))
+- To open the lab, go to **Settings → General → Open laboratory**. ([#15](https://github.com/girte/speechek/issues/15))
+
 ## [0.5.2] - 2026-12-12
 
 ### Changed

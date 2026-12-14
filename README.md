@@ -22,7 +22,7 @@ Windows 11, no subscription, no local models, no powerful GPU.
 
 </div>
 
-**Contents:** [How it works](#how-it-works) · [Why Speechek](#why-speechek) · [Three modes](#three-modes) · [Get started](#get-started) · [Hotkeys](#hotkeys) · [Settings](#settings) · [Privacy and limits](#privacy-and-limits) · [FAQ](#faq)
+**Contents:** [How it works](#how-it-works) · [Why Speechek](#why-speechek) · [Three modes](#three-modes) · [OpenAI-compatible connections](#openai-compatible-connections) · [Get started](#get-started) · [Hotkeys](#hotkeys) · [Settings](#settings) · [Privacy and limits](#privacy-and-limits) · [FAQ](#faq)
 
 ## How it works
 
@@ -42,7 +42,7 @@ Changed your mind halfway? Press **Esc**. The recording is dropped, nothing gets
 
 **🎛️ Three Gemini modes, so you don't force every task into one style.** Recognition while you speak, a cleaned-up version after you stop, or your exact words. See below.
 
-Already have a compatible speech recognition server? You can also [add an OpenAI-compatible connection](docs/user-guide.md#openai-compatible-connections) and use it instead of Gemini.
+Already have a compatible speech recognition server? You can also [add an OpenAI-compatible connection](#openai-compatible-connections) and use it instead of Gemini.
 
 ## Three modes
 
@@ -54,7 +54,18 @@ Already have a compatible speech recognition server? You can also [add an OpenAI
 
 If Live Smart's result is incomplete, Speechek processes the whole retained recording in Smart mode after you stop. This can add processing time and uses Gemini quota; if it fails, nothing is pasted. See [Live Smart details](docs/user-guide.md#recognition-modes-and-the-lab).
 
-Not sure which one fits you? Go to **Settings → General → Open laboratory**. Record once and compare all applied providers side by side, including Gemini's three modes when you have keys. A lab recording sends a request to every provider shown.
+Not sure which one fits you? Go to **Settings → General → Open laboratory**. Record once and compare all applied providers side by side, including Gemini's three modes when you have keys. A lab recording sends requests to every provider shown.
+
+## OpenAI-compatible connections
+
+- Use this option if you already have a compatible server, such as a local Whisper server or an API gateway that supports OpenAI Audio Transcriptions. You don't need a Gemini key for it.
+- In **Settings → Providers**, click **+ Add OpenAI-compatible connection**. You can add several. Save each with **Apply**, then pick one for dictation under **Recognition → Provider**.
+- Enter the full **Transcription endpoint** (not just the server address) and **API key**. Type the **Transcription model** or choose one with **Get models**. You can also set **Language** and use **Transcription prompt** to suggest names and spellings.
+- Recognition starts after you stop recording. There's no live text. If your server limits audio length per request, set **Maximum fragment length, s** to split long recordings at pauses where possible.
+- **Clean up text with a chat model** is optional and is not Gemini's **Smart** mode. It adds a few seconds. If cleanup fails, Speechek pastes the original transcript and shows a warning.
+- Your speech goes to the server you set up. The owner's terms and prices apply. The endpoints and key are stored only in encrypted `secrets.bin`.
+
+See the [setup instructions in the user guide](docs/user-guide.md#openai-compatible-connections).
 
 ## Get started
 

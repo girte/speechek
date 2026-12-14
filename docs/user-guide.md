@@ -74,7 +74,7 @@ Connections don't show live text. Speechek sends only one transcription or clean
 ## Dictating
 
 1. Click into the text field where the text should go.
-2. Press **F2** (or your own hotkey) and speak. A small pill at the bottom of the screen shows **Recording**, a level meter and a timer.
+2. Press **F2** (or your own hotkey). Some microphones, for example with NVIDIA Broadcast, need a moment. Wait for the pill at the bottom of the screen to switch from **Preparing** to **Recording**, then speak. The pill also shows a level meter and a timer.
 3. Press **F2** again. The pill switches to **Processing**.
 4. When the text is ready, the pill disappears and the text is pasted into whatever field is active at that moment. The text also stays on your clipboard.
 
